@@ -76,7 +76,12 @@ from .error import (
     Terminated,
     error_json,
 )
-from .task import _validate_hint_override_names, _without_hint_overrides, run_local_task
+from .task import (
+    _validate_hint_override_names,
+    _validate_runtime_override_names,
+    _without_hint_overrides,
+    run_local_task,
+)
 
 _CallFuture = futures.Future[tuple[str, Env.Bindings[Value.Base]]]
 
@@ -252,14 +257,13 @@ def _download_workflow_input_files(
     )
 
 
-def _validate_workflow_hint_overrides(
-    workflow: Tree.Workflow, inputs: Env.Bindings[Value.Base]
-) -> None:
+def _validate_workflow_overrides(workflow: Tree.Workflow, inputs: Env.Bindings[Value.Base]) -> None:
     """
-    At workflow startup, validate the launch inputs' hint overrides against
-    the declared hints of each called task (recursing into subworkflows), so
-    a bad override is an input error before any task runs (see
-    _validate_hint_override_names in WDL.runtime.task).
+    At workflow startup, validate the launch inputs' hint and
+    runtime/requirements overrides for each called task (recursing into
+    subworkflows), so a bad override is an input error before any task runs
+    (see _validate_hint_override_names and _validate_runtime_override_names
+    in WDL.runtime.task).
     """
     for call in Tree._calls(workflow):
         callee = call.callee
@@ -270,8 +274,9 @@ def _validate_workflow_hint_overrides(
             override_names = [b.name for b in call_inputs.enter_namespace("hints")]
             if override_names:
                 _validate_hint_override_names(callee.hints, override_names)
+            _validate_runtime_override_names(call_inputs)
         elif isinstance(callee, Tree.Workflow):
-            _validate_workflow_hint_overrides(callee, call_inputs)
+            _validate_workflow_overrides(callee, call_inputs)
 
 
 def run_local_workflow(
@@ -342,9 +347,9 @@ def run_local_workflow(
             cache.flock(logfile, exclusive=True)  # flock top-level workflow.log
         write_values_json(inputs, os.path.join(run_dir, "inputs.json"), namespace=workflow.name)
 
-        # reject unacceptable hint overrides for any called task, before
-        # running (or cache-serving) anything
-        _validate_workflow_hint_overrides(workflow, inputs)
+        # reject unacceptable hint/runtime overrides for any called task,
+        # before running (or cache-serving) anything
+        _validate_workflow_overrides(workflow, inputs)
 
         # query call cache
         cache_inputs = _without_hint_overrides(workflow.available_inputs, inputs)

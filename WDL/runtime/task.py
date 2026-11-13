@@ -17,7 +17,18 @@ from typing import (
 
 import regex
 
-from .. import Env, Error, Expr, StdLib, Tree, Type, Value, _find_override_namespace, _util
+from .. import (
+    Env,
+    Error,
+    Expr,
+    StdLib,
+    Tree,
+    Type,
+    Value,
+    _find_override_namespace,
+    _util,
+    _validate_override_name,
+)
 from .._util import (
     LoggingFileHandler,
     TerminationSignalFlag,
@@ -137,13 +148,15 @@ def run_local_task(  # type: ignore[return]
         cleanup.enter_context(_statusbar.task_slotted())
         maybe_container = None
         try:
-            # reject invalid hint overrides up front, before the call cache
-            # lookup, so a cache hit cannot bypass the rejection (workflow
-            # runs validate them at startup likewise); _eval_task_hints
-            # repeats the check on the localized inputs it receives
+            # reject invalid hint/runtime overrides up front, before the
+            # call cache lookup, so a cache hit cannot bypass the rejection
+            # (workflow runs validate them at startup likewise);
+            # _eval_task_hints/_eval_task_runtime repeat the checks on the
+            # localized inputs they receive
             _validate_hint_override_names(
                 task.hints, [b.name for b in inputs.enter_namespace("hints")]
             )
+            _validate_runtime_override_names(inputs)
             cache_inputs = _without_hint_overrides(task.available_inputs, inputs)
             cache_key = call_cache_key(task.name, task.digest, cache_inputs)
             cached = cache.get(cache_key, cache_inputs, task.effective_outputs)
@@ -700,6 +713,7 @@ def _eval_task_runtime(
     # WDL 1.3, task_subset binds the pre-evaluation `task` struct for the attempt
     if task_subset is not None:
         env = env.bind("task", task_subset)
+    _validate_runtime_override_names(inputs)
     runtime_defaults = cfg.get_dict("task_runtime", "defaults")
     if run_id.startswith("download-"):
         runtime_defaults.update(cfg.get_dict("task_runtime", "download_defaults"))
@@ -819,14 +833,25 @@ def _without_hint_overrides(
     return inputs.filter(lambda b: not is_hint_override(b))
 
 
+def _validate_runtime_override_names(inputs: Env.Bindings[Value.Base]) -> None:
+    # Validate launch-input runtime/requirements override names arriving as
+    # raw bindings (the Python-API path, bypassing launch-input parsing):
+    # each name must be an identifier, as a source-declared key must be (see
+    # WDL._validate_override_name, applied during launch-input parsing).
+    for namespace in ("runtime", "requirements"):
+        for b in inputs.enter_namespace(namespace):
+            _validate_override_name(namespace, b.name)
+
+
 def _validate_hint_override_names(
     task_hints: dict[str, Tree.HintValue], override_names: Iterable[str]
 ) -> None:
     # Validate launch-input hint override names against a task's declared
-    # hints: each name must address a top-level hint key, and it may not
-    # target a key declared with a hints{...}/input{...}/output{...} block.
-    # The dotted-path check repeats the one in WDL._find_override_namespace,
-    # for inputs built through the Python API (bypassing launch-input
+    # hints: each name must be an identifier addressing a top-level hint
+    # key, and it may not target a key declared with a
+    # hints{...}/input{...}/output{...} block. The dotted-path and
+    # identifier checks repeat those in WDL._find_override_namespace, for
+    # inputs built through the Python API (bypassing launch-input
     # parsing).
     for name in override_names:
         if "." in name:
@@ -835,6 +860,7 @@ def _validate_hint_override_names(
                 " top-level hint keys only; overriding a value within a hint is"
                 " not supported yet (see openwdl/wdl#773)"
             )
+        _validate_override_name("hints", name)
         declared = task_hints.get(name)
         if isinstance(declared, (Tree.HintsObject, Tree.IOHints)):
             kind = "hints" if isinstance(declared, Tree.HintsObject) else declared.kind

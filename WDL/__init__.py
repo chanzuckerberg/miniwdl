@@ -13,6 +13,8 @@ from collections.abc import Awaitable, Callable
 
 from typing import Any
 
+import regex
+
 # NOTE: submodule import order is load-bearing for this package's circular imports
 # (importing _parser early triggers Tree to fully initialize before _parser's own
 # module-level annotations are evaluated); do not sort.
@@ -296,6 +298,21 @@ def values_from_json(
     return ans
 
 
+def _validate_override_name(namespace: str, name: str) -> None:
+    # Override names stand in for keys of the requirements/runtime/hints
+    # section, which the grammar constrains to CNAME
+    # (/[a-zA-Z][a-zA-Z0-9_]*/, see WDL._grammar); require the same of names
+    # supplied through launch inputs or the Python API. Among other
+    # meaningless names, this excludes "_message", which would collide with
+    # the structured-logging constructor when the assembled runtime/hint
+    # values are logged by ** expansion.
+    if not regex.fullmatch("[a-zA-Z][a-zA-Z0-9_]*", name):
+        raise Error.InputError(
+            f"invalid {namespace} override name '{name}': override names must be"
+            " identifiers (a letter, followed by letters, digits, and underscores)"
+        )
+
+
 def _find_override_namespace(
     key_parts: list[str], placeholder_exists: Callable[[str], bool]
 ) -> tuple[str, int] | None:
@@ -313,18 +330,18 @@ def _find_override_namespace(
             and len(key_parts) > idx + 1
             and placeholder_exists(".".join(key_parts[:idx] + ["_" + override]))
         ):
-            if override == "hints":
+            name = ".".join(key_parts[idx + 1 :])
+            if override == "hints" and "." in name:
                 # A hint override may only address a top-level hint key. The
                 # WDL specification is ambiguous about nested hint overrides,
                 # so miniwdl does not commit to a reading while
                 # openwdl/wdl#773 is unresolved.
-                name = ".".join(key_parts[idx + 1 :])
-                if "." in name:
-                    raise Error.InputError(
-                        f"unsupported hint override '{name}': hint overrides address"
-                        " top-level hint keys only; overriding a value within a hint is"
-                        " not supported yet (see openwdl/wdl#773)"
-                    )
+                raise Error.InputError(
+                    f"unsupported hint override '{name}': hint overrides address"
+                    " top-level hint keys only; overriding a value within a hint is"
+                    " not supported yet (see openwdl/wdl#773)"
+                )
+            _validate_override_name(override, name)
             return (override, idx)
     return None
 

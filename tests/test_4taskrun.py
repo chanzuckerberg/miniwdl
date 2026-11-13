@@ -2082,6 +2082,222 @@ class TestProcessHints(unittest.TestCase):
         self.assertEqual(self.RecordingContainer.run_count, 2)
 
 
+class TestOverrideNameValidation(unittest.TestCase):
+    """
+    Overrides supplied under the requirements/runtime/hints namespaces name
+    keys the task could have declared in the corresponding section, so their
+    names must be identifiers (a letter, followed by letters, digits, and
+    underscores) -- the grammar's rule for source-declared keys. Invalid
+    names are input errors at launch-input parsing, at workflow startup,
+    and in the raw-bindings (Python API) path -- never a downstream
+    TypeError (a "_message" override name otherwise collides with the
+    structured-logging constructor when the values are logged).
+    """
+
+    class RecordingContainer(TaskContainer):
+        # most recent instance, kept on the class because run_local_task
+        # instantiates the container itself
+        last_instance = None
+        # number of task commands actually run, across all instances
+        run_count = 0
+
+        @classmethod
+        def global_init(cls, cfg, logger):
+            pass
+
+        @classmethod
+        def detect_resource_limits(cls, cfg, logger):
+            # generous, so process_runtime() doesn't adjust values to them
+            return {"cpu": 1024, "mem_bytes": 1 << 40}
+
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            type(self).last_instance = self
+
+        def _run(self, logger, terminating, command):
+            type(self).run_count += 1
+            return 0
+
+    TASK_WDL = """version 1.2
+    task t {
+        command <<< echo hello >>>
+        output { String out = "done" }
+        hints { max_cpu: 2 }
+    }
+    """
+
+    WORKFLOW_WDL = """version 1.2
+    task t1 {
+        command <<< echo one >>>
+        output { String out = "one" }
+    }
+    task t2 {
+        input { String s }
+        command <<< echo ~{s} >>>
+        output { String out = s }
+        hints { max_cpu: 2 }
+    }
+    workflow wf {
+        call t1
+        call t2 {
+            input: s = t1.out
+        }
+        output {
+            String out = t2.out
+        }
+    }
+    """
+
+    def setUp(self):
+        self._dir = tempfile.mkdtemp(prefix="miniwdl_test_override_names_")
+        self._logger = logging.getLogger(self.id())
+        self.RecordingContainer.last_instance = None
+        self.RecordingContainer.run_count = 0
+        self._cfg = WDL.runtime.config.Loader(self._logger, [])
+        self._cfg.override({"scheduler": {"container_backend": "override_name_test"}})
+        WDL.runtime.task_container._backends["override_name_test"] = self.RecordingContainer
+        self.addCleanup(WDL.runtime.task_container._backends.pop, "override_name_test", None)
+
+    def tearDown(self):
+        shutil.rmtree(self._dir)
+
+    def _task(self):
+        doc = WDL.parse_document(self.TASK_WDL)
+        doc.typecheck()
+        return doc.tasks[0]
+
+    def test_launch_inputs_reject_invalid_override_names(self):
+        # every non-identifier shape is an input error at launch-input
+        # parsing, in all three override namespaces
+        task = self._task()
+        for namespace in ("requirements", "runtime", "hints"):
+            for name in ("_message", "9cpu", "foo.bar", "foo-bar", "bad name", ""):
+                key = f"t.{namespace}.{name}"
+                with self.assertRaises(WDL.Error.InputError, msg=key) as ctx:
+                    WDL.values_from_json(
+                        {key: 1},
+                        task.available_inputs,
+                        task.required_inputs,
+                        namespace="t",
+                    )
+                if name:
+                    self.assertIn(name, str(ctx.exception), msg=key)
+
+    def test_launch_inputs_accept_valid_override_names(self):
+        # identifiers with digits/underscores after the first letter are
+        # accepted as overrides in all three namespaces
+        task = self._task()
+        inputs = WDL.values_from_json(
+            {
+                "t.runtime.cpu": 2,
+                "t.runtime.mem_GB2": "4 GB",
+                "t.requirements.max_retries9": 1,
+                "t.hints.max_cpu": 4,
+                "t.hints.x": True,
+            },
+            task.available_inputs,
+            task.required_inputs,
+            namespace="t",
+        )
+        self.assertEqual(inputs["runtime.cpu"], WDL.Value.Int(2))
+        self.assertEqual(inputs["hints.max_cpu"], WDL.Value.Int(4))
+
+    def test_raw_bindings_reject_invalid_override_names(self):
+        # inputs built through the Python API, bypassing launch-input
+        # parsing, are rejected by run_local_task before anything runs --
+        # including the "_message" names that otherwise crash the
+        # structured-logging call inside process_runtime()/process_hints()
+        task = self._task()
+        for name in (
+            "runtime._message",
+            "runtime.foo.bar",
+            "requirements.9cpu",
+            "hints._message",
+        ):
+            inputs = Env.Bindings().bind(name, WDL.Value.Int(1))
+            with self.assertRaises(WDL.runtime.RunFailed, msg=name) as ctx:
+                WDL.runtime.run_local_task(
+                    self._cfg, task, inputs, run_dir=self._dir, logger_prefix=[self.id()]
+                )
+            self.assertIsInstance(ctx.exception.__cause__, WDL.Error.InputError, msg=name)
+            self.assertIn(name.split(".", 1)[1], str(ctx.exception.__cause__), msg=name)
+        self.assertIsNone(self.RecordingContainer.last_instance)
+        self.assertEqual(self.RecordingContainer.run_count, 0)
+
+    def test_workflow_startup_rejects_invalid_override_names(self):
+        # a bad override for t2 is rejected at workflow startup, before t1
+        # (or any task) runs -- for runtime and hints overrides alike
+        doc = WDL.parse_document(self.WORKFLOW_WDL)
+        doc.typecheck()
+        wf = doc.workflow
+        for name in ("t2.runtime._message", "t2.hints._message"):
+            inputs = Env.Bindings().bind(name, WDL.Value.Int(1))
+            with self.assertRaises(WDL.Error.InputError, msg=name):
+                WDL.runtime.workflow.run_local_workflow(
+                    self._cfg, wf, inputs, run_dir=self._dir
+                )
+            self.assertIsNone(self.RecordingContainer.last_instance)
+            self.assertEqual(self.RecordingContainer.run_count, 0)
+
+    def test_workflow_startup_rejects_invalid_override_name_in_subworkflow(self):
+        # the startup validation recurses into subworkflows for runtime
+        # overrides as it does for hint overrides
+        with open(os.path.join(self._dir, "lib.wdl"), "w") as f:
+            f.write(
+                """version 1.2
+                task hinted {
+                    command <<< echo hello >>>
+                    output { String out = "done" }
+                }
+                workflow sub {
+                    call hinted
+                    output { String out = hinted.out }
+                }
+                """
+            )
+        with open(os.path.join(self._dir, "main.wdl"), "w") as f:
+            f.write(
+                """version 1.2
+                import "lib.wdl" as lib
+                workflow wf {
+                    call lib.sub as sub
+                    output { String out = sub.out }
+                }
+                """
+            )
+        doc = WDL.load(os.path.join(self._dir, "main.wdl"))  # (load typechecks)
+        wf = doc.workflow
+        inputs = Env.Bindings().bind("sub.hinted.runtime._message", WDL.Value.Int(1))
+        with self.assertRaises(WDL.Error.InputError):
+            WDL.runtime.workflow.run_local_workflow(self._cfg, wf, inputs, run_dir=self._dir)
+        self.assertIsNone(self.RecordingContainer.last_instance)
+        self.assertEqual(self.RecordingContainer.run_count, 0)
+
+    def test_valid_overrides_run_end_to_end(self):
+        # positive control: valid override names (including digits and
+        # underscores after the first letter) are delivered as usual
+        task = self._task()
+        inputs = WDL.values_from_json(
+            {
+                "t.runtime.cpu": 2,
+                "t.hints.max_cpu": 4,
+                "t.hints.custom_1": "x",
+            },
+            task.available_inputs,
+            task.required_inputs,
+            namespace="t",
+        )
+        _, outputs = WDL.runtime.run_local_task(
+            self._cfg, task, inputs, run_dir=self._dir, logger_prefix=[self.id()]
+        )
+        self.assertEqual(WDL.values_to_json(outputs), {"out": "done"})
+        container = self.RecordingContainer.last_instance
+        self.assertIsNotNone(container)
+        self.assertEqual(container.hints_values["max_cpu"], WDL.Value.Int(4))
+        self.assertEqual(container.hints_values["custom_1"], WDL.Value.String("x"))
+        self.assertEqual(container.runtime_values["cpu"], 2)
+
+
 class TestPerAttemptEvaluation(unittest.TestCase):
     """
     Requirements and hints are (re)evaluated before each task attempt, with
