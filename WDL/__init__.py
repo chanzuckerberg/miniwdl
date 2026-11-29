@@ -322,6 +322,18 @@ def values_from_json(
     return ans
 
 
+def _reject_dotted_hint_override(name: str) -> None:
+    # The WDL specification is ambiguous about nested hint overrides, so
+    # miniwdl does not commit to a reading while openwdl/wdl#773 is
+    # unresolved.
+    if "." in name:
+        raise Error.InputError(
+            f"unsupported hint override '{name}': hint overrides address"
+            " top-level hint keys only; overriding a value within a hint is"
+            " not supported yet (see openwdl/wdl#773)"
+        )
+
+
 def _find_override_namespace(
     key_parts: list[str], placeholder_exists: Callable[[str], bool]
 ) -> tuple[str, int] | None:
@@ -340,17 +352,7 @@ def _find_override_namespace(
             and placeholder_exists(".".join(key_parts[:idx] + ["_" + override]))
         ):
             if override == "hints":
-                # A hint override may only address a top-level hint key. The
-                # WDL specification is ambiguous about nested hint overrides,
-                # so miniwdl does not commit to a reading while
-                # openwdl/wdl#773 is unresolved.
-                name = ".".join(key_parts[idx + 1 :])
-                if "." in name:
-                    raise Error.InputError(
-                        f"unsupported hint override '{name}': hint overrides address"
-                        " top-level hint keys only; overriding a value within a hint is"
-                        " not supported yet (see openwdl/wdl#773)"
-                    )
+                _reject_dotted_hint_override(".".join(key_parts[idx + 1 :]))
             return (override, idx)
     return None
 

@@ -17,7 +17,18 @@ from typing import (
 
 import regex
 
-from .. import Env, Error, Expr, StdLib, Tree, Type, Value, _find_override_namespace, _util
+from .. import (
+    Env,
+    Error,
+    Expr,
+    StdLib,
+    Tree,
+    Type,
+    Value,
+    _find_override_namespace,
+    _reject_dotted_hint_override,
+    _util,
+)
 from .._util import (
     LoggingFileHandler,
     TerminationSignalFlag,
@@ -774,19 +785,20 @@ def _without_hint_overrides(
 def _validate_hint_override_names(
     task_hints: dict[str, Tree.HintValue], override_names: Iterable[str]
 ) -> None:
-    # Validate launch-input hint override names against a task's declared
-    # hints: each name must address a top-level hint key, and it may not
-    # target a key declared with a hints{...}/input{...}/output{...} block.
-    # The dotted-path check repeats the one in WDL._find_override_namespace,
-    # for inputs built through the Python API (bypassing launch-input
-    # parsing).
+    # Every route to task execution validates hint override names here
+    # (workflow startup, the pre-cache check in run_local_task, and
+    # _eval_task_hints) -- including bindings built through the Python
+    # API, which bypass launch-input parsing.
+    seen: dict[str, str] = {}
     for name in override_names:
-        if "." in name:
+        _reject_dotted_hint_override(name)
+        canonical = Tree._TASK_HINT_ALIASES.get(name, name)
+        if canonical in seen:
             raise Error.InputError(
-                f"unsupported hint override '{name}': hint overrides address"
-                " top-level hint keys only; overriding a value within a hint is"
-                " not supported yet (see openwdl/wdl#773)"
+                f"hint overrides '{seen[canonical]}' and '{name}' name the same hint;"
+                " supply only one"
             )
+        seen[canonical] = name
         declared = task_hints.get(name)
         if isinstance(declared, (Tree.HintsObject, Tree.IOHints)):
             kind = "hints" if isinstance(declared, Tree.HintsObject) else declared.kind
@@ -808,27 +820,20 @@ def _eval_task_hints(
     :meth:`WDL.runtime.task_container.TaskContainer.process_hints`.
 
     Like :func:`_eval_task_runtime`, evaluate hint expressions in the task input
-    environment ``env``. Input JSON overrides in the ``hints`` namespace of
+    environment ``env``. Overrides in the ``hints`` namespace of
     ``inputs`` replace top-level keys without evaluating superseded expressions.
+    They may also supply hint keys the task doesn't declare.
     Nested ``hints{...}`` objects and ``input{...}``/``output{...}`` blocks evaluate
-    to :class:`WDL.Value.Struct` of :class:`WDL.Type.Object`, the same shape as JSON
-    overrides. As with ``requirements{}``, an evaluation error propagates (failing the
-    task); overriding a hint avoids evaluating its expression.
+    to :class:`WDL.Value.Struct` of :class:`WDL.Type.Object`. As with
+    ``requirements{}``, an evaluation error propagates (failing the task).
     """
     hint_bindings = list(inputs.enter_namespace("hints"))
     _validate_hint_override_names(task.hints, [b.name for b in hint_bindings])
     # reserved hints' camelCase aliases are normalized (in declared hints and
     # overrides alike), so an override given as maxMemory supersedes a declared
     # max_memory, and consumers need check only one name
-    overrides: dict[str, Value.Base] = {}
-    for b in hint_bindings:
-        name = Tree._TASK_HINT_ALIASES.get(b.name, b.name)
-        if name in overrides:
-            raise Error.InputError(
-                f"hint overrides '{name}' and its alias '{b.name}' (or vice versa) are both"
-                " given; supply one"
-            )
-        overrides[name] = b.value
+    # _validate_hint_override_names has already excluded alias conflicts
+    overrides = {Tree._TASK_HINT_ALIASES.get(b.name, b.name): b.value for b in hint_bindings}
 
     ans: dict[str, Value.Base] = {}
     for key, v in task.hints.items():
