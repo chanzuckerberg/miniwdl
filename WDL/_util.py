@@ -293,7 +293,9 @@ class StructuredLogMessage:
     kwargs: dict[str, Any]
 
     # from https://docs.python.org/3/howto/logging-cookbook.html#implementing-structured-logging
-    def __init__(self, _message: str, **kwargs) -> None:
+    # _message (and self) are positional-only so that structured fields named
+    # "self" or "_message" can be supplied as keyword arguments
+    def __init__(self, _message: str, /, **kwargs) -> None:
         self.message = _message
         self.kwargs = kwargs
 
