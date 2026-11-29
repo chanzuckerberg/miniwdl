@@ -33,27 +33,6 @@ if TYPE_CHECKING:
     from .. import Tree
 
 
-def _task_previous_snapshot_or_none(
-    snapshot: dict[str, Any] | None,
-) -> dict[str, Any]:
-    """
-    Normalize a ``task.previous`` snapshot for Value.from_json(): a snapshot dict as produced
-    by TaskContainer.snapshot_task_previous(), or -- on the first attempt -- a dict with every
-    member None (per the WDL 1.3 specification, all fields are None on the first try).
-    """
-    if snapshot is None:
-        return {
-            "memory": None,
-            "cpu": None,
-            "container": None,
-            "gpu": None,
-            "fpga": None,
-            "disks": None,
-            "max_retries": None,
-        }
-    return dict(snapshot)
-
-
 class TaskContainer(ABC):
     """
     Base class for task containers, subclassed by runtime-specific backends (e.g. Docker).
@@ -152,13 +131,13 @@ class TaskContainer(ABC):
     The core task runner replaces it with checked copies when attempt/return_code become known.
     """
 
-    previous_attempt_snapshot: dict[str, Any] | None
+    previous_attempt_snapshot: Value.Struct | None
     """
-    WDL 1.3: snapshot of the previous attempt's computed requirements (raw JSON-like
-    values keyed by the ``task.previous`` member names), captured by
-    snapshot_task_previous() when an attempt fails and a retry is to be scheduled;
-    None before the first attempt completes. build_task_runtime_info_struct() exposes
-    it as the struct's ``previous`` member.
+    WDL 1.3: snapshot of the previous attempt's computed requirements, as a
+    ``task.previous`` struct value, captured by snapshot_task_previous() when an
+    attempt fails and a retry is to be scheduled; None before the first attempt
+    completes. build_task_runtime_info_struct() exposes it as the struct's
+    ``previous`` member.
     """
 
     stderr_callback: Callable[[str], None] | None
@@ -259,14 +238,14 @@ class TaskContainer(ABC):
         the container properly.
 
         The core task runner calls this before each task attempt, with the expressions
-        re-evaluated for that attempt, and each call rebuilds self.runtime_values from
-        scratch: values from a previous attempt don't carry over. Subclasses may
-        override this to process custom runtime entries (before or after invoking
-        this base version), and must likewise (re)populate everything they need on
-        each call.
+        re-evaluated for that attempt; the runner clears self.runtime_values just
+        before each call, so values from a previous attempt don't carry over.
+        Subclasses may override this to process custom runtime entries (before or
+        after invoking this base version) -- entries a subclass writes into
+        self.runtime_values before invoking this base version are kept -- and must
+        likewise (re)populate everything they need on each call.
         """
 
-        self.runtime_values = {}
         ans = self.runtime_values
 
         if "inlineDockerfile" in runtime_eval:
@@ -436,32 +415,36 @@ class TaskContainer(ABC):
         # NOTE: spec says to fall back to requested/default if actual not available; we're using
         # host limits for cpu/memory and None for container when missing.
 
-        task_info = {
-            "name": task.name,
-            "id": run_id,
-            "container": container_value,
-            "cpu": cpu_value,
-            "memory": memory_value,
-            "gpu": [],
-            "fpga": [],
-            "disks": {},
+        assert task_type.members is not None
+        task_info: dict[str, Value.Base] = {
+            "name": Value.String(task.name),
+            "id": Value.String(run_id),
+            "container": (
+                Value.String(container_value) if container_value is not None else Value.Null()
+            ),
+            "cpu": Value.Float(cpu_value),
+            "memory": Value.Int(memory_value),
+            "gpu": Value.Array(Type.String(), []),
+            "fpga": Value.Array(Type.String(), []),
+            "disks": Value.Map((Type.String(), Type.Int()), []),
             # TODO: populate gpu/fpga/disks from actual/requested runtime info when available.
-            "attempt": max(0, self.try_counter - 1),
+            "attempt": Value.Int(max(0, self.try_counter - 1)),
             # NOTE: end_time is always None; spec distinguishes None vs 0 vs positive deadline.
-            "end_time": None,
-            "meta": Expr._meta_value_to_json(task.meta),
-            "parameter_meta": Expr._meta_value_to_json(task.parameter_meta),
+            "end_time": Value.Null(),
+            "meta": Value.from_json(task_type.members["meta"], Expr._meta_value_to_json(task.meta)),
+            "parameter_meta": Value.from_json(
+                task_type.members["parameter_meta"],
+                Expr._meta_value_to_json(task.parameter_meta),
+            ),
         }
         if wdl_version_geq(task.effective_wdl_version, WDLVersion.V1_3):
             # WDL 1.3: expose the effective max_retries requirement (after
             # process_runtime() postprocessing and any per-call input overrides),
             # and the previous attempt's computed requirements (all None on the
             # first attempt).
-            task_info["max_retries"] = int(self.runtime_values.get("maxRetries", 0))
-            task_info["previous"] = _task_previous_snapshot_or_none(self.previous_attempt_snapshot)
-        task_value = Value.from_json(task_type, task_info)
-        assert isinstance(task_value, Value.Struct)
-        self.task_runtime_info_struct = task_value
+            task_info["max_retries"] = Value.Int(int(self.runtime_values.get("maxRetries", 0)))
+            task_info["previous"] = self.task_previous_struct(task)
+        self.task_runtime_info_struct = Value.Struct(task_type, task_info)
         self.check_task_runtime_info_struct()
 
     def check_task_runtime_info_struct(self) -> None:
@@ -510,44 +493,46 @@ class TaskContainer(ABC):
         )
         self.check_task_runtime_info_struct()
 
-    def snapshot_task_previous(self) -> dict[str, Any]:
+    def snapshot_task_previous(self, task: "Tree.Task") -> None:
         """
-        Capture the current attempt's computed requirements as a ``task.previous``
-        snapshot (raw JSON-like values keyed by the ``task.previous`` member names),
-        for use when scheduling the next attempt. The values are the ones exposed
-        through the task runtime info struct for the current attempt -- i.e. the
-        requested values after evaluation, postprocessing (e.g. clamping to host
-        limits), and per-call input overrides -- except ``max_retries``, which is the
-        attempt's effective ``maxRetries`` runtime value.
+        Save the current attempt's computed requirements for the next attempt's
+        ``task.previous``: the task runtime info struct as built during this
+        attempt's preparation -- the requested values after evaluation,
+        postprocessing (e.g. clamping to host limits), and per-call input
+        overrides -- projected onto the ``task.previous`` member type.
+        Backend-hook and plugin edits to runtime_values after the struct is
+        built are not reflected.
         """
         assert self.task_runtime_info_struct is not None
-        values = self.task_runtime_info_struct.value
+        previous_type = task.task_previous_struct_type()
+        assert previous_type.members is not None
+        current = self.task_runtime_info_struct.value
+        # index the source members directly: if the full struct ever lacks
+        # one, that's schema drift and should fail here, not silently
+        # produce a None member
+        self.previous_attempt_snapshot = Value.Struct(
+            previous_type,
+            {
+                name: current[name].coerce(member_type)
+                for name, member_type in previous_type.members.items()
+            },
+        )
 
-        def raw(name: str) -> Any:
-            v = values.get(name)
-            return None if v is None or isinstance(v, Value.Null) else v.value
-
-        gpu = raw("gpu")
-        fpga = raw("fpga")
-        disks = values.get("disks")
-        return {
-            "memory": raw("memory"),
-            "cpu": (float(raw("cpu")) if raw("cpu") is not None else None),
-            "container": raw("container"),
-            "gpu": ([elt.value for elt in gpu] if gpu is not None else None),
-            "fpga": ([elt.value for elt in fpga] if fpga is not None else None),
-            "disks": (
-                {k.value: v.value for k, v in disks.value} if isinstance(disks, Value.Map) else None
-            ),
-            "max_retries": int(self.runtime_values.get("maxRetries", 0)),
-        }
+    def task_previous_struct(self, task: "Tree.Task") -> Value.Struct:
+        """
+        The ``task.previous`` value for the current attempt: the snapshot of the
+        previous attempt's computed requirements, or -- on the first attempt --
+        a struct with every member None (per the WDL 1.3 specification).
+        """
+        if self.previous_attempt_snapshot is not None:
+            return self.previous_attempt_snapshot
+        return Value.Struct(task.task_previous_struct_type(), {})
 
     def task_runtime_info_subset_struct(
         self,
         run_id: str,
         task: "Tree.Task",
         attempt: int,
-        previous_snapshot: dict[str, Any] | None,
     ) -> Value.Struct:
         """
         Build the limited pre-evaluation ``task`` struct value (WDL 1.3) to bind while
@@ -557,17 +542,23 @@ class TaskContainer(ABC):
         first attempt).
         """
         subset_type = task.task_runtime_info_struct_type(pre_evaluation=True)
-        task_info = {
-            "name": task.name,
-            "id": run_id,
-            "attempt": attempt,
-            "previous": _task_previous_snapshot_or_none(previous_snapshot),
-            "meta": Expr._meta_value_to_json(task.meta),
-            "parameter_meta": Expr._meta_value_to_json(task.parameter_meta),
-        }
-        task_value = Value.from_json(subset_type, task_info)
-        assert isinstance(task_value, Value.Struct)
-        return task_value
+        assert subset_type.members is not None
+        return Value.Struct(
+            subset_type,
+            {
+                "name": Value.String(task.name),
+                "id": Value.String(run_id),
+                "attempt": Value.Int(attempt),
+                "previous": self.task_previous_struct(task),
+                "meta": Value.from_json(
+                    subset_type.members["meta"], Expr._meta_value_to_json(task.meta)
+                ),
+                "parameter_meta": Value.from_json(
+                    subset_type.members["parameter_meta"],
+                    Expr._meta_value_to_json(task.parameter_meta),
+                ),
+            },
+        )
 
     def run(self, logger: logging.Logger, command: str) -> None:
         """
