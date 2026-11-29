@@ -221,6 +221,11 @@ def parse_tasks(txt: str, version: str | None = None) -> list[Task]:
     return _parser.parse_tasks(txt, version)
 
 
+# Override values arrive as untyped JSON, with no declared WDL type to coerce a
+# structured value to. Without a fixed target type, its downstream behavior can't
+# be made predictable. Map literals make this worse by unifying member types
+# (coercing to String when members disagree) instead of preserving them. Reject
+# structured overrides until they can be given predictable semantics.
 def _reject_override_objects(key: str, value_json: Any) -> None:
     """
     Reject an override value containing a JSON object at any depth.
@@ -230,8 +235,9 @@ def _reject_override_objects(key: str, value_json: Any) -> None:
         item = stack.pop()
         if isinstance(item, dict):
             raise Error.InputError(
-                f"override {key} contains a JSON object; overrides with nested objects "
-                "aren't yet supported. Declare compound values in the WDL source instead."
+                f"override {key} contains a JSON object; overrides with objects as "
+                "values or nested in arrays aren't yet supported. Declare compound "
+                "values in the WDL source instead."
             )
         if isinstance(item, list):
             stack.extend(item)

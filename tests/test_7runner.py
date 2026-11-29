@@ -2204,8 +2204,9 @@ class TestDirectoryIO(RunnerTestCase):
 
     def _assert_override_object_rejected(self, ctx, key):
         self.assertIn(
-            f"override {key} contains a JSON object; overrides with nested objects aren't "
-            "yet supported. Declare compound values in the WDL source instead.",
+            f"override {key} contains a JSON object; overrides with objects as values "
+            "or nested in arrays aren't yet supported. Declare compound values in the "
+            "WDL source instead.",
             str(ctx.exception),
         )
 
