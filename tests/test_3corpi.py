@@ -168,29 +168,29 @@ class Lint(unittest.TestCase):
                 message
                 for _pos, lint_class, message, suppressed in WDL.Lint.collect(doc)
                 if lint_class == "Deprecated"
-                and message.startswith("Map literal member value(s)")
+                and message.startswith("Map literal values")
                 and not suppressed
             ]
 
     def test_map_literal_coercion_deprecation_mixed(self):
+        # The warning is independent of WDL version and key type.
         lint = self._map_literal_coercion_deprecations(
             """
-            version 1.1
+            version 1.0
             workflow w {
-                Map[String, String] m = {"cpu": 4, "memory": "16G"}
+                Map[Int, String] m = {1: 4, 2: "16G"}
             }
             """
         )
         self.assertEqual(
             [
-                "Map literal member value(s) of type Int will be coerced to String; make all the map values string literals, or define an appropriate struct [deprecated: chanzuckerberg/miniwdl#956]"
+                "Map literal values of type Int will be coerced to String; use string literals for all values or define an appropriate struct [deprecated: chanzuckerberg/miniwdl#956]"
             ],
             lint,
         )
 
     def test_map_literal_coercion_deprecation_homogeneous_silent(self):
-        # no warning when the literal doesn't unify to String by coercion,
-        # nor for Any-typed member values
+        # Only coercion to String within the literal counts; Any-typed values are exempt.
         lint = self._map_literal_coercion_deprecations(
             """
             version 1.1
@@ -199,6 +199,7 @@ class Lint(unittest.TestCase):
                 Map[String, Int] all_int = {"a": 1, "b": 2}
                 Map[String, Float] numeric_mix = {"a": 1, "b": 2.5}
                 Map[String, String] any_member = {"a": "x", "b": read_json("cfg.json")}
+                Map[String, String] int_declared_string = {"a": 1, "b": 2}
                 Map[String, String] from_var = all_string
             }
             """
@@ -219,7 +220,7 @@ class Lint(unittest.TestCase):
         )
         self.assertEqual(
             [
-                "Map literal member value(s) of type File will be coerced to String; make all the map values string literals, or define an appropriate struct [deprecated: chanzuckerberg/miniwdl#956]"
+                "Map literal values of type File will be coerced to String; use string literals for all values or define an appropriate struct [deprecated: chanzuckerberg/miniwdl#956]"
             ],
             lint,
         )
@@ -236,7 +237,7 @@ class Lint(unittest.TestCase):
         )
         self.assertEqual(
             [
-                "Map literal member value(s) of type Int will be coerced to String; make all the map values string literals, or define an appropriate struct [deprecated: chanzuckerberg/miniwdl#956]"
+                "Map literal values of type Int will be coerced to String; use string literals for all values or define an appropriate struct [deprecated: chanzuckerberg/miniwdl#956]"
             ],
             lint,
         )
@@ -268,7 +269,7 @@ class Lint(unittest.TestCase):
         )
         self.assertEqual(
             [
-                "Map literal member value(s) of type Float, Int will be coerced to String; make all the map values string literals, or define an appropriate struct [deprecated: chanzuckerberg/miniwdl#956]"
+                "Map literal values of type Float, Int will be coerced to String; use string literals for all values or define an appropriate struct [deprecated: chanzuckerberg/miniwdl#956]"
             ],
             lint,
         )

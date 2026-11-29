@@ -1434,8 +1434,7 @@ class Deprecated(Linter):
         ):
             self.add(obj, "replace 'object' with specific struct type [WDL >= 1.1]", obj.pos)
         if isinstance(obj, Expr.Map) and obj.items:
-            # Map literal whose member values unify to String only by coercing the
-            # non-String members (e.g. {"cpu": 4, "memory": "16G"})
+            # The warning depends on the literal's inferred value type, not its context.
             assert isinstance(obj.type, Type.Map)
             if isinstance(obj.type.item_type[1], Type.String):
                 coerced = sorted(
@@ -1448,10 +1447,10 @@ class Deprecated(Linter):
                 if coerced:
                     self.add(
                         obj,
-                        "Map literal member value(s) of type "
+                        "Map literal values of type "
                         + ", ".join(coerced)
-                        + " will be coerced to String; make all the map values string"
-                        " literals, or define an appropriate struct"
+                        + " will be coerced to String; use string literals for all values"
+                        " or define an appropriate struct"
                         " [deprecated: chanzuckerberg/miniwdl#956]",
                         obj.pos,
                     )
