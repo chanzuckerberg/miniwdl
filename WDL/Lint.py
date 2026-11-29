@@ -1503,10 +1503,10 @@ class Deprecated(Linter):
             if coerced:
                 self.add(
                     obj,
-                    "Map literal values of type "
+                    "Map literal with mixed types: non-String values ("
                     + ", ".join(coerced)
-                    + " will be coerced to String; use string literals for all values"
-                    " or define an appropriate struct"
+                    + ") will be coerced to String in an upcoming miniwdl version;"
+                    " use string literals for all values or define a struct"
                     " [deprecated: chanzuckerberg/miniwdl#956]",
                     obj.pos,
                 )

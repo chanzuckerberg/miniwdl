@@ -168,7 +168,7 @@ class Lint(unittest.TestCase):
                 message
                 for _pos, lint_class, message, suppressed in WDL.Lint.collect(doc)
                 if lint_class == "Deprecated"
-                and message.startswith("Map literal values")
+                and message.startswith("Map literal with mixed types:")
                 and not suppressed
             ]
 
@@ -184,7 +184,7 @@ class Lint(unittest.TestCase):
         )
         self.assertEqual(
             [
-                "Map literal values of type Int will be coerced to String; use string literals for all values or define an appropriate struct [deprecated: chanzuckerberg/miniwdl#956]"
+                "Map literal with mixed types: non-String values (Int) will be coerced to String in an upcoming miniwdl version; use string literals for all values or define a struct [deprecated: chanzuckerberg/miniwdl#956]"
             ],
             lint,
         )
@@ -220,7 +220,7 @@ class Lint(unittest.TestCase):
         )
         self.assertEqual(
             [
-                "Map literal values of type File will be coerced to String; use string literals for all values or define an appropriate struct [deprecated: chanzuckerberg/miniwdl#956]"
+                "Map literal with mixed types: non-String values (File) will be coerced to String in an upcoming miniwdl version; use string literals for all values or define a struct [deprecated: chanzuckerberg/miniwdl#956]"
             ],
             lint,
         )
@@ -237,7 +237,7 @@ class Lint(unittest.TestCase):
         )
         self.assertEqual(
             [
-                "Map literal values of type Int will be coerced to String; use string literals for all values or define an appropriate struct [deprecated: chanzuckerberg/miniwdl#956]"
+                "Map literal with mixed types: non-String values (Int) will be coerced to String in an upcoming miniwdl version; use string literals for all values or define a struct [deprecated: chanzuckerberg/miniwdl#956]"
             ],
             lint,
         )
@@ -269,7 +269,7 @@ class Lint(unittest.TestCase):
         )
         self.assertEqual(
             [
-                "Map literal values of type Float, Int will be coerced to String; use string literals for all values or define an appropriate struct [deprecated: chanzuckerberg/miniwdl#956]"
+                "Map literal with mixed types: non-String values (Float, Int) will be coerced to String in an upcoming miniwdl version; use string literals for all values or define a struct [deprecated: chanzuckerberg/miniwdl#956]"
             ],
             lint,
         )
@@ -286,7 +286,7 @@ class Lint(unittest.TestCase):
         )
         self.assertEqual(
             [
-                "Map literal values of type Int will be coerced to String; use string literals for all values or define an appropriate struct [deprecated: chanzuckerberg/miniwdl#956]"
+                "Map literal with mixed types: non-String values (Int) will be coerced to String in an upcoming miniwdl version; use string literals for all values or define a struct [deprecated: chanzuckerberg/miniwdl#956]"
             ],
             lint,
         )
@@ -305,9 +305,9 @@ class Lint(unittest.TestCase):
         )
         self.assertEqual(
             [
-                "Map literal values of type Int will be coerced to String; use string literals for all values or define an appropriate struct [deprecated: chanzuckerberg/miniwdl#956]",
-                "Map literal values of type Int will be coerced to String; use string literals for all values or define an appropriate struct [deprecated: chanzuckerberg/miniwdl#956]",
-                "Map literal values of type Int will be coerced to String; use string literals for all values or define an appropriate struct [deprecated: chanzuckerberg/miniwdl#956]",
+                "Map literal with mixed types: non-String values (Int) will be coerced to String in an upcoming miniwdl version; use string literals for all values or define a struct [deprecated: chanzuckerberg/miniwdl#956]",
+                "Map literal with mixed types: non-String values (Int) will be coerced to String in an upcoming miniwdl version; use string literals for all values or define a struct [deprecated: chanzuckerberg/miniwdl#956]",
+                "Map literal with mixed types: non-String values (Int) will be coerced to String in an upcoming miniwdl version; use string literals for all values or define a struct [deprecated: chanzuckerberg/miniwdl#956]",
             ],
             lint,
         )
@@ -324,7 +324,7 @@ class Lint(unittest.TestCase):
         )
         self.assertEqual(
             [
-                "Map literal values of type Array[Int]+ will be coerced to String; use string literals for all values or define an appropriate struct [deprecated: chanzuckerberg/miniwdl#956]"
+                "Map literal with mixed types: non-String values (Array[Int]+) will be coerced to String in an upcoming miniwdl version; use string literals for all values or define a struct [deprecated: chanzuckerberg/miniwdl#956]"
             ],
             lint,
         )
@@ -364,7 +364,7 @@ class Lint(unittest.TestCase):
         )
         self.assertEqual(
             [
-                "Map literal values of type Int will be coerced to String; use string literals for all values or define an appropriate struct [deprecated: chanzuckerberg/miniwdl#956]"
+                "Map literal with mixed types: non-String values (Int) will be coerced to String in an upcoming miniwdl version; use string literals for all values or define a struct [deprecated: chanzuckerberg/miniwdl#956]"
             ],
             lint,
         )
@@ -387,7 +387,7 @@ class Lint(unittest.TestCase):
         )
         self.assertEqual(
             [
-                "Map literal values of type Int will be coerced to String; use string literals for all values or define an appropriate struct [deprecated: chanzuckerberg/miniwdl#956]"
+                "Map literal with mixed types: non-String values (Int) will be coerced to String in an upcoming miniwdl version; use string literals for all values or define a struct [deprecated: chanzuckerberg/miniwdl#956]"
             ],
             lint,
         )
@@ -410,7 +410,7 @@ class Lint(unittest.TestCase):
         )
         self.assertEqual(
             [
-                "Map literal values of type Int will be coerced to String; use string literals for all values or define an appropriate struct [deprecated: chanzuckerberg/miniwdl#956]"
+                "Map literal with mixed types: non-String values (Int) will be coerced to String in an upcoming miniwdl version; use string literals for all values or define a struct [deprecated: chanzuckerberg/miniwdl#956]"
             ],
             lint,
         )
@@ -434,7 +434,7 @@ class Lint(unittest.TestCase):
         )
         self.assertEqual(
             [
-                "Map literal values of type Int will be coerced to String; use string literals for all values or define an appropriate struct [deprecated: chanzuckerberg/miniwdl#956]"
+                "Map literal with mixed types: non-String values (Int) will be coerced to String in an upcoming miniwdl version; use string literals for all values or define a struct [deprecated: chanzuckerberg/miniwdl#956]"
             ],
             lint,
         )
@@ -493,7 +493,7 @@ class Lint(unittest.TestCase):
         )
         self.assertEqual(
             [
-                "Map literal values of type Int will be coerced to String; use string literals for all values or define an appropriate struct [deprecated: chanzuckerberg/miniwdl#956]"
+                "Map literal with mixed types: non-String values (Int) will be coerced to String in an upcoming miniwdl version; use string literals for all values or define a struct [deprecated: chanzuckerberg/miniwdl#956]"
             ],
             lint,
         )
