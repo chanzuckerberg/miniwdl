@@ -2,7 +2,6 @@
 Local task runner
 """
 
-import copy
 import json
 import logging
 import os
@@ -242,8 +241,6 @@ def run_local_task(  # type: ignore[return]
                 def prepare_attempt(
                     container: "TaskContainer",
                     attempt: int,
-                    runtime_overrides: dict[str, Any] | None = None,
-                    runtime_removed: set[str] | None = None,
                 ) -> Env.Bindings[Value.Base]:
                     # (Re)evaluate the requirements/runtime and hints expressions
                     # for the given attempt and deliver them to the container --
@@ -256,12 +253,11 @@ def run_local_task(  # type: ignore[return]
                     # pre-evaluation subset of `task`, reflecting this attempt
                     # and the previous attempt's computed requirements; it's
                     # bound into the evaluation environment here, once, for
-                    # both evaluators. On retries, the plugin's first-attempt
-                    # edits to runtime_values (runtime_overrides/runtime_removed)
-                    # are reapplied last -- after both container hooks and the
-                    # struct rebuild, so the struct keeps recording the
-                    # attempt's evaluated values while the command runs with
-                    # the edited ones -- as the plugin isn't reconsulted.
+                    # both evaluators. The plugins that process the task's
+                    # inputs, command, and outputs are consulted only on the
+                    # first attempt (see _try_task), so any edits they made
+                    # to runtime_values don't carry into the values refreshed
+                    # here.
                     stdlib = TaskInputStdLib(
                         task.effective_wdl_version,
                         logger,
@@ -290,17 +286,6 @@ def run_local_task(  # type: ignore[return]
                             # sets the counter for the attempt being prepared
                             container.update_task_runtime_info_struct(attempt=Value.Int(attempt))
                         ans_env = ans_env.bind("task", container.task_runtime_info_struct)
-                    if runtime_overrides or runtime_removed:
-                        for key in runtime_removed or ():
-                            container.runtime_values.pop(key, None)
-                        # fresh copies, so this attempt's values stay isolated
-                        # from the recorded edits (see _try_task); if a copy
-                        # somehow fails, skip the entry -- never install the
-                        # recorded object itself
-                        for key, v in (runtime_overrides or {}).items():
-                            fresh = _snapshot_runtime_value(v)
-                            if fresh is not _INELIGIBLE:
-                                container.runtime_values[key] = fresh
                     return ans_env
 
                 container_env = prepare_attempt(container, 0)
@@ -923,68 +908,19 @@ def _eval_task_hints(
     return ans
 
 
-_INELIGIBLE = object()
-"""Sentinel: a runtime_values entry not eligible for plugin-edit replay."""
-
-
-def _snapshot_runtime_value(value: Any) -> Any:
+def _edited_runtime_value_names(before: dict[str, Any], after: dict[str, Any]) -> set[str]:
     """
-    An isolated deep copy of a runtime_values entry for the plugin-edit
-    snapshot/replay in _try_task, or _INELIGIBLE if the entry isn't plain
-    data (see _is_plain_runtime_data) or can't be copied -- a failed copy is
-    never used as a replay value.
+    Names of top-level entries added to, removed from, or changed in a
+    runtime_values dict between two shallow snapshots of it (e.g. around
+    _try_task's consultation of the plugins that process the task's inputs,
+    command, and outputs). The comparison is by entry name and top-level
+    value only; an in-place edit to a nested value goes undetected.
     """
-    if not _is_plain_runtime_data(value):
-        return _INELIGIBLE
-    try:
-        return copy.deepcopy(value)
-    except Exception:
-        return _INELIGIBLE
-
-
-_PLAIN_DATA_MAX_DEPTH = 100
-_PLAIN_DATA_MAX_VISITS = 10_000
-
-
-def _is_plain_runtime_data(value: Any) -> bool:
-    """
-    Whether a runtime_values entry is plain data -- None, a bool/int/float/str,
-    or a list/tuple/dict (with string keys) composed of plain data, of the
-    exact built-in types: the JSON-like shape runtime_values normally hold,
-    derived from WDL values. Only plain data has the value equality the
-    plugin-edit detection in _try_task relies on, so opaque backend/plugin
-    state (locks, tokens, ...), subclasses that could override copying or
-    equality, and cyclic or over-deep structures are all excluded from
-    detection and replay. The walk is iterative and counts every visit
-    against a budget, so shared (DAG-shaped) containers can't make the
-    check itself do exponential work.
-    """
-    stack = [(value, 0)]
-    visits = 0
-    while stack:
-        v, depth = stack.pop()
-        visits += 1
-        if visits > _PLAIN_DATA_MAX_VISITS or depth > _PLAIN_DATA_MAX_DEPTH:
-            return False
-        ty = type(v)
-        if v is None or ty is bool or ty is int or ty is float or ty is str:
-            continue
-        if ty is dict or ty is list or ty is tuple:
-            # bound the queue itself: a wide container's children are all
-            # enqueued at once, so check the budget before enqueuing them
-            # (len() is constant-time on the exact built-in containers)
-            if visits + len(stack) + len(v) > _PLAIN_DATA_MAX_VISITS:
-                return False
-            if ty is dict:
-                for k, sub in v.items():
-                    if type(k) is not str:
-                        return False
-                    stack.append((sub, depth + 1))
-            else:
-                stack.extend((sub, depth + 1) for sub in v)
-        else:
-            return False
-    return True
+    ans = set(before.keys() ^ after.keys())
+    for key in before.keys() & after.keys():
+        if before[key] is not after[key] and before[key] != after[key]:
+            ans.add(key)
+    return ans
 
 
 def _try_task(
@@ -996,10 +932,7 @@ def _try_task(
     container_env: Env.Bindings[Value.Base],
     terminating: Callable[[], bool],
     cache_add_paths: CallCacheAddPaths,
-    prepare_attempt: Callable[
-        ["TaskContainer", int, "dict[str, Any] | None", "set[str] | None"],
-        Env.Bindings[Value.Base],
-    ],
+    prepare_attempt: Callable[["TaskContainer", int], Env.Bindings[Value.Base]],
     has_task_plugins: bool,
 ) -> "TaskContainer":
     """
@@ -1020,10 +953,13 @@ def _try_task(
 
     command = None
     plugin_changed_command = False
-    # the plugin's first-attempt edits to container.runtime_values, recorded
-    # at the plugin stage below and reapplied by each retry refresh
-    plugin_runtime_overrides: dict[str, Any] = {}
-    plugin_runtime_removed: set[str] = set()
+    # names of container.runtime_values entries edited on the first attempt
+    # by the plugin that processed the task's inputs, command, and outputs
+    # (detected at the plugin stage below); the edits don't carry into
+    # reevaluated retry attempts, and the first retry refresh logs a warning
+    # naming them
+    plugin_runtime_edits: set[str] = set()
+    plugin_runtime_edits_warned = False
     assert isinstance(task.command, Expr.TaskCommand)
     # Most task.* values can change from one attempt to the next (task.attempt,
     # and in WDL 1.3 also task.previous and the computed requirements, which are
@@ -1048,35 +984,15 @@ def _try_task(
             )
             if container.try_counter == 1:
                 assert retries == 0 and interruptions == 0 and not plugin_changed_command
-                # let plugin(s) process command & container. When a task
-                # plugin is present and a retry is possible, first snapshot
-                # runtime_values so the plugin's edits can be detected
-                # afterwards and reapplied on retries,
-                # when each refresh rebuilds runtime_values from the
-                # re-evaluated expressions (the plugin isn't reconsulted).
-                # The replay preserves observed *changes* to top-level
-                # entries: an edit setting a key to the value it already
-                # holds is indistinguishable from no edit, and a changed
-                # nested value replaces the whole top-level entry. Only
-                # plain data participates in the detection (see
-                # _is_plain_runtime_data); entry removals are detected by
-                # name for every entry. The recorded edits are isolated
-                # copies, so later mutation of the running attempt's values
-                # can't alter what replays.
-                capture_plugin_edits = has_task_plugins and (
-                    max_retries > 0 or max_interruptions > 0
-                )
+                # let plugin(s) process command & container. These plugins
+                # (the coroutine plugins that process the task's inputs,
+                # command, and outputs -- not container backends) are
+                # consulted only on this first attempt; copy runtime_values
+                # (shallowly) beforehand so their edits to it can be
+                # detected afterwards, solely to warn if a retry refresh
+                # proceeds without them (see below).
                 runtime_values_before_plugins = (
-                    {
-                        k: snap
-                        for k, v in container.runtime_values.items()
-                        if (snap := _snapshot_runtime_value(v)) is not _INELIGIBLE
-                    }
-                    if capture_plugin_edits
-                    else None
-                )
-                runtime_value_names_before_plugins = (
-                    set(container.runtime_values) if capture_plugin_edits else None
+                    dict(container.runtime_values) if has_task_plugins else None
                 )
                 recv = plugins.send({"command": command, "container": container})
                 plugin_command, container = (recv[k] for k in ("command", "container"))
@@ -1084,21 +1000,9 @@ def _try_task(
                     plugin_changed_command = True
                     command = plugin_command
                 if runtime_values_before_plugins is not None:
-                    assert runtime_value_names_before_plugins is not None
-                    plugin_runtime_overrides = {
-                        k: snap
-                        for k, v in container.runtime_values.items()
-                        if (snap := _snapshot_runtime_value(v)) is not _INELIGIBLE
-                        and (
-                            k not in runtime_values_before_plugins
-                            or runtime_values_before_plugins[k] != v
-                        )
-                    }
-                    plugin_runtime_removed = {
-                        k
-                        for k in runtime_value_names_before_plugins
-                        if k not in container.runtime_values
-                    }
+                    plugin_runtime_edits = _edited_runtime_value_names(
+                        runtime_values_before_plugins, container.runtime_values
+                    )
         assert isinstance(command, str)
         logger.debug(_("command", command=command.strip()))
 
@@ -1169,8 +1073,9 @@ def _try_task(
                 # command.
                 member_ref = f"task.{command_task_member}" if command_task_member else "task"
                 raise Error.RuntimeError(
-                    f"task command uses {member_ref}, but a task plugin changed "
-                    f"the command; cannot retry with an updated {member_ref} value"
+                    f"task command uses {member_ref}, but a plugin that processes the "
+                    f"task's inputs, command, and outputs changed the command; cannot "
+                    f"retry with an updated {member_ref} value"
                 ) from exn
             if is_wdl13:
                 # Snapshot the outgoing attempt's computed requirements; the next
@@ -1179,12 +1084,21 @@ def _try_task(
                 container.snapshot_task_previous(task)
             _delete_work(cfg, logger, container, False)
             container.reset(logger)
-            container_env = prepare_attempt(
-                container,
-                container.try_counter - 1,
-                plugin_runtime_overrides,
-                plugin_runtime_removed,
-            )
+            if plugin_runtime_edits and not plugin_runtime_edits_warned:
+                # the refresh rebuilds runtime_values from the re-evaluated
+                # expressions, without reconsulting the plugin that
+                # processed the task's inputs, command, and outputs, so its
+                # first-attempt edits to runtime_values don't carry into
+                # this attempt; say so rather than dropping them silently
+                logger.warning(
+                    _(
+                        "runtime edits by the plugin that processed the task's inputs, "
+                        "command, and outputs do not carry into reevaluated attempts",
+                        runtime_values=sorted(plugin_runtime_edits),
+                    )
+                )
+                plugin_runtime_edits_warned = True
+            container_env = prepare_attempt(container, container.try_counter - 1)
 
 
 def _eval_task_command(

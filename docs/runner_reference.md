@@ -55,7 +55,7 @@ These attributes can also be set for a given call when the run starts; see [Over
 
 WDL 1.2 tasks may also have a `hints {}` section, with optional hints that the execution engine can use or ignore. The runner evaluates each task's hints, in the same environment as its `requirements`, and passes the values to the container backend. The built-in backends don't act on any hint, but a [backend plugin](runner_backends.md#external-plugins) can. As with `requirements`, an error evaluating a hint fails the task; [overriding](#overriding-requirements-and-hints) the hint avoids evaluating its expression.
 
-Requirements and hints are re-evaluated before each attempt of a task run, so a backend sees fresh values on every retry. (The number of retries is governed by the first attempt's `max_retries`.)
+Requirements and hints are re-evaluated before each attempt of a task run, so a backend sees fresh values on every retry. (The number of retries is governed by the first attempt's `max_retries`.) Task plugins (the coroutine plugins that process a task's inputs, command, and outputs; not container backends) are consulted only once, before the first attempt: on retries the re-evaluation proceeds without them, so any changes they made to the runtime values apply to the first attempt only, and the runner logs a warning naming the dropped changes if a retry proceeds.
 
 ## Overriding requirements and hints
 
