@@ -685,28 +685,29 @@ class NonStringKeyMapJSON(Linter):
 
 @a_linter
 class MapLiteralStringCoercion(Linter):
-    # Map literal whose member values unify to String, coercing the non-String
-    # members to strings (e.g. {"cpu": 4, "memory": "16G"} stringifies 4)
+    # Map literal with member values coerced to String under the literal's
+    # unified value type, including coercions nested inside compound member
+    # values (e.g. {"cpu": 4, "memory": "16G"} stringifies 4)
 
     def expr(self, obj: Expr.Base) -> Any:
         if isinstance(obj, Expr.Map) and obj.items:
+            # The warning depends on the literal's inferred value type, not its context.
             assert isinstance(obj.type, Type.Map)
-            if isinstance(obj.type.item_type[1], Type.String):
-                coerced = sorted(
-                    {
-                        str(v.type)
-                        for (_, v) in obj.items
-                        if not isinstance(v.type, (Type.String, Type.Any))
-                    }
+            coerced = sorted(
+                {
+                    ty
+                    for (_, v) in obj.items
+                    for ty in _stringified_types(v.type, obj.type.item_type[1])
+                }
+            )
+            if coerced:
+                self.add(
+                    obj,
+                    "Map literal member value(s) of type "
+                    + ", ".join(coerced)
+                    + " coerced to String",
+                    obj.pos,
                 )
-                if coerced:
-                    self.add(
-                        obj,
-                        "Map literal member value(s) of type "
-                        + ", ".join(coerced)
-                        + " coerced to String",
-                        obj.pos,
-                    )
 
 
 @a_linter
@@ -1415,6 +1416,63 @@ class UnboundDeclaration(Linter):
                     obj,
                     f"{obj.type} {obj.name} should either be in the input section or bound to an expression",
                 )
+
+
+def _stringified_types(from_type: Type.Base, to_type: Type.Base) -> set[str]:
+    # Collect the names of types within from_type that coercion to to_type would
+    # stringify, recursing into compound types. Positions typed Any on either
+    # side are exempt: an Any value may already be a string, and an Any target
+    # stringifies nothing.
+    if isinstance(from_type, Type.Any) or isinstance(to_type, Type.Any):
+        return set()
+    if isinstance(to_type, Type.String):
+        return set() if isinstance(from_type, Type.String) else {str(from_type)}
+    if isinstance(from_type, Type.Pair) and isinstance(to_type, Type.Pair):
+        return _stringified_types(from_type.left_type, to_type.left_type) | _stringified_types(
+            from_type.right_type, to_type.right_type
+        )
+    if isinstance(from_type, Type.Array) and isinstance(to_type, Type.Array):
+        return _stringified_types(from_type.item_type, to_type.item_type)
+    if isinstance(from_type, Type.Map) and isinstance(to_type, Type.Map):
+        return _stringified_types(
+            from_type.item_type[0], to_type.item_type[0]
+        ) | _stringified_types(from_type.item_type[1], to_type.item_type[1])
+    if isinstance(to_type, Type.StructInstance) and to_type.members:
+        # object, Map, and struct values coerce to a struct field-by-field
+        if isinstance(from_type, Type.Map):
+            vty = from_type.item_type[1]
+            if from_type.literal_keys is not None:
+                return {
+                    ty
+                    for name in from_type.literal_keys & to_type.members.keys()
+                    for ty in _stringified_types(vty, to_type.members[name])
+                }
+
+            # With unknown keys, every required field must accept the Map's
+            # value type. Only compatible fields can receive entries.
+            if any(not vty.coerces(mty) for mty in to_type.members.values() if not mty.optional):
+                return set()
+            return {
+                ty
+                for mty in to_type.members.values()
+                if vty.coerces(mty)
+                for ty in _stringified_types(vty, mty)
+            }
+        if isinstance(from_type, (Type.Object, Type.StructInstance)):
+            return {
+                ty
+                for name, fty in (from_type.members or {}).items()
+                if name in to_type.members
+                for ty in _stringified_types(fty, to_type.members[name])
+            }
+    if isinstance(from_type, Type.Object) and isinstance(to_type, Type.Map):
+        # Object field names are already strings; only field values can stringify.
+        return {
+            ty
+            for fty in from_type.members.values()
+            for ty in _stringified_types(fty, to_type.item_type[1])
+        }
+    return set()
 
 
 @a_linter
