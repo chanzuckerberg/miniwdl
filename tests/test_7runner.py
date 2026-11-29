@@ -6,6 +6,7 @@ import tempfile
 import random
 import os
 import shutil
+import sys
 import time
 import multiprocessing
 import docker
@@ -2179,6 +2180,126 @@ class TestDirectoryIO(RunnerTestCase):
         assert len(logs.records) == 1
         assert "deprecated" in logs.records[0].getMessage()
 
+    def _override_fixture(self):
+        # task with a declared Map input, for requirements/runtime override tests
+        with open(os.path.join(self._dir, "override.wdl"), mode="w") as outfile:
+            outfile.write(
+                R"""
+                version 1.2
+                task t {
+                    input {
+                        Map[String, Int] m = {}
+                        Int x = 1
+                    }
+                    command { echo "hi" }
+                    output {
+                        String o = "done"
+                    }
+                    requirements {
+                        cpu: 1
+                    }
+                }
+                """
+            )
+        return WDL.load(os.path.join(self._dir, "override.wdl"))
+
+    def _assert_override_object_rejected(self, ctx, key):
+        self.assertIn(
+            f"override {key} contains a JSON object; overrides with objects as values "
+            "or nested in arrays aren't yet supported (see chanzuckerberg/miniwdl#967). "
+            "Declare compound values in the WDL source instead.",
+            str(ctx.exception),
+        )
+
+    def test_input_json_override_object_rejected(self):
+        # reject JSON objects at any depth
+        target = self._override_fixture().tasks[0]
+        for key, value in [
+            ("t.requirements.custom_map", {"a": 1}),
+            ("t.runtime.custom_map", {"a": 1}),
+            # the array-of-maps case: object nested inside an array
+            ("t.requirements.fallback_order", [{"cpu": 4, "memory": "16G"}]),
+            ("t.requirements.deep", [[{"a": 1}]]),
+        ]:
+            with self.assertRaises(WDL.Error.InputError) as ctx:
+                WDL.CLI.runner_input_json_file(
+                    target.available_inputs, target.name, json.dumps({key: value}), None, "/"
+                )
+            self._assert_override_object_rejected(ctx, key)
+
+    def test_input_json_override_scalars_and_arrays_ok(self):
+        # scalar and (nested) array-of-scalars overrides still apply, and a declared
+        # Map input in the same inputs JSON is still read against its declared type
+        target = self._override_fixture().tasks[0]
+        payload = {
+            "t.m": {"a": 1, "b": 2},
+            "t.requirements.cpu": 4,
+            "t.requirements.memory": "16G",
+            "t.requirements.zones": ["us-east", "us-west"],
+            "t.requirements.matrix": [[1, 2], [3]],
+        }
+        env = WDL.CLI.runner_input_json_file(
+            target.available_inputs, target.name, json.dumps(payload), None, "/"
+        )
+        got = {b.name: b.value.json for b in env}
+        self.assertEqual(got["m"], {"a": 1, "b": 2})
+        self.assertEqual(got["requirements.cpu"], 4)
+        self.assertEqual(got["requirements.memory"], "16G")
+        self.assertEqual(got["requirements.zones"], ["us-east", "us-west"])
+        self.assertEqual(got["requirements.matrix"], [[1, 2], [3]])
+
+    def test_command_line_override_object_rejected(self):
+        # the same restriction applies to overrides supplied as name=value on the
+        # command line, in JSON text form
+        doc = self._override_fixture()
+        for arg in [
+            'requirements.custom_map={"a": 1}',
+            'requirements.fallback_order=[{"cpu": 4}]',
+        ]:
+            with self.assertRaises(WDL.Error.InputError) as ctx:
+                WDL.CLI.runner_input(doc, [arg], None, [], [])
+            self._assert_override_object_rejected(ctx, arg.split("=", 1)[0])
+
+        _target, env, _json = WDL.CLI.runner_input(
+            doc, ["requirements.cpu=4", "requirements.memory=16G"], None, [], []
+        )
+        got = {b.name: b.value.json for b in env}
+        self.assertEqual(got["requirements.cpu"], 4)
+        self.assertEqual(got["requirements.memory"], "16G")
+
+    def test_command_line_override_malformed_json_bounded(self):
+        # JSON text that defeats the decoder (an integer beyond the digit
+        # limit) is an input error, not a traceback or a silent fallback to
+        # a string value. Deeply nested JSON text is an input error only if
+        # the decoder actually hits its limits: newer Pythons parse nesting
+        # that older ones reject, and the resulting value (arrays all the
+        # way down, no objects) is a valid override. Either way, decoder
+        # trouble must never escape as a traceback. Set the interpreter
+        # limits explicitly, so the outcomes don't depend on ambient
+        # configuration.
+        doc = self._override_fixture()
+        deep = "requirements.deep=" + "[" * 10000 + "]" * 10000
+        old_recursion_limit = sys.getrecursionlimit()
+        sys.setrecursionlimit(2000)
+        try:
+            try:
+                WDL.CLI.runner_input(doc, [deep], None, [], [])
+            except WDL.Error.InputError as exn:
+                # the decoder hit the recursion limit
+                self.assertIn("exceeds decoder limits", str(exn))
+            if hasattr(sys, "set_int_max_str_digits"):
+                old_digit_limit = sys.get_int_max_str_digits()
+                sys.set_int_max_str_digits(1000)
+                try:
+                    arg = 'requirements.big={"a": ' + "1" * 5000 + "}"
+                    with self.assertRaises(WDL.Error.InputError, msg=arg[:40]) as ctx:
+                        WDL.CLI.runner_input(doc, [arg], None, [], [])
+                    self.assertIn("exceeds decoder limits", str(ctx.exception), msg=arg[:40])
+                finally:
+                    sys.set_int_max_str_digits(old_digit_limit)
+        finally:
+            sys.setrecursionlimit(old_recursion_limit)
+
 
 class TestNoneLiteral(RunnerTestCase):
     def test_none_eval(self):
@@ -2868,10 +2989,10 @@ class TestHintsCLIInputs(unittest.TestCase):
         # for JSON, and by runner_input for the command line
         with self.assertRaises(WDL.Error.InputError) as ctx:
             json_call_inputs("t.hints.aws.instance_type", "p5.24xlarge")
-        self.assertIn("openwdl/wdl#773", str(ctx.exception))
+        self.assertIn("chanzuckerberg/miniwdl#967", str(ctx.exception))
         with self.assertRaises(WDL.Error.InputError) as ctx:
             cli_call_inputs("t.hints.aws.instance_type=p5.24xlarge")
-        self.assertIn("openwdl/wdl#773", str(ctx.exception))
+        self.assertIn("chanzuckerberg/miniwdl#967", str(ctx.exception))
 
 
 class MiscRegressionTests(RunnerTestCase):

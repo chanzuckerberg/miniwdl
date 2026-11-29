@@ -382,10 +382,10 @@ class TaskContainer(ABC):
 
         * Keys use the spec's names: the camelCase aliases of reserved hints (e.g.
           maxMemory) are normalized to the snake_case names (max_memory).
-        * A value's shape can depend on where it came from, as with process_runtime():
-          a declared Map (e.g. disks) arrives as Value.Map, but a JSON override of it
-          as Value.Struct of Type.Object. Its .json gives plain JSON-like data either
-          way. (#959)
+        * Override values are scalars or arrays of scalars (JSON objects aren't
+          accepted; see chanzuckerberg/miniwdl#967). As with process_runtime(), an
+          overridden array's item type is Any, where a declared array literal's is
+          specific (e.g. Int). (#959)
         * Overrides arrive untyped (they aren't checked against the declared hints'
           types), so coerce and validate values defensively.
         * This is called after runtime_values is populated by process_runtime() (so

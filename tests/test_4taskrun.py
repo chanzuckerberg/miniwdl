@@ -1903,10 +1903,12 @@ class TestProcessHints(unittest.TestCase):
 
     def test_block_hint_override_rejected_at_workflow_start(self):
         # t2 depends on t1; an override of t2's block-declared "aws" hint is
-        # rejected at workflow startup, before t1 (or any task) runs
+        # rejected at workflow startup, before t1 (or any task) runs. (The
+        # override value is scalar: an object value would be rejected even
+        # earlier, while the inputs JSON is parsed.)
         with self.assertRaises(WDL.Error.InputError) as ctx:
-            self._run_workflow({"wf.t2.hints.aws": {"instance_type": "m5.large"}})
-        self.assertIn("openwdl/wdl#773", str(ctx.exception))
+            self._run_workflow({"wf.t2.hints.aws": "m5.large"})
+        self.assertIn("chanzuckerberg/miniwdl#967", str(ctx.exception))
         self.assertIsNone(self.RecordingContainer.last_instance)
         self.assertEqual(self.RecordingContainer.run_count, 0)
 
@@ -1945,14 +1947,14 @@ class TestProcessHints(unittest.TestCase):
         doc = WDL.load(os.path.join(self._dir, "main.wdl"))  # (load typechecks)
         wf = doc.workflow
         inputs = WDL.values_from_json(
-            {"wf.sub.hinted.hints.aws": {"instance_type": "m5.large"}},
+            {"wf.sub.hinted.hints.aws": "m5.large"},
             wf.available_inputs,
             wf.required_inputs,
             namespace="wf",
         )
         with self.assertRaises(WDL.Error.InputError) as ctx:
             WDL.runtime.workflow.run_local_workflow(self._cfg, wf, inputs, run_dir=self._dir)
-        self.assertIn("openwdl/wdl#773", str(ctx.exception))
+        self.assertIn("chanzuckerberg/miniwdl#967", str(ctx.exception))
         self.assertIsNone(self.RecordingContainer.last_instance)
         self.assertEqual(self.RecordingContainer.run_count, 0)
 
@@ -1987,7 +1989,7 @@ class TestProcessHints(unittest.TestCase):
         doc.typecheck()
         task = doc.tasks[0]
         inputs = WDL.values_from_json(
-            {"hinted.hints.aws": {"instance_type": "m5.large"}},
+            {"hinted.hints.aws": "m5.large"},
             task.available_inputs,
             task.required_inputs,
             namespace="hinted",
@@ -2007,6 +2009,56 @@ class TestProcessHints(unittest.TestCase):
             )
         self.assertIsInstance(ctx.exception.__cause__, WDL.Error.InputError)
         self.assertEqual(cache.get_calls, 0)
+
+    def test_cache_hit_cannot_bypass_hint_alias_conflict(self):
+        class HitCache:
+            def __init__(self):
+                self.get_calls = 0
+
+            def flock(self, *args, **kwargs):
+                pass
+
+            def get(self, key, inputs, outputs):
+                self.get_calls += 1
+                return {"out": WDL.Value.String("cached")}
+
+        doc = WDL.parse_document(
+            """version 1.2
+            task hinted {
+                command <<< echo hello >>>
+                output { String out = "done" }
+                hints { max_cpu: 2 }
+            }
+            """
+        )
+        doc.typecheck()
+        task = doc.tasks[0]
+        for spellings in (
+            {"hinted.hints.maxMemory": "1 GiB", "hinted.hints.max_memory": "2 GiB"},
+            {"hinted.hints.max_memory": "2 GiB", "hinted.hints.maxMemory": "1 GiB"},
+        ):
+            inputs = WDL.values_from_json(
+                spellings,
+                task.available_inputs,
+                task.required_inputs,
+                namespace="hinted",
+            )
+            cache = HitCache()
+            with self.assertRaises(WDL.runtime.RunFailed, msg=str(spellings)) as ctx:
+                WDL.runtime.run_local_task(
+                    self._cfg,
+                    task,
+                    inputs,
+                    run_dir=self._dir,
+                    _cache=cache,
+                    logger_prefix=[self.id()],
+                )
+            cause = ctx.exception.__cause__
+            self.assertIsInstance(cause, WDL.Error.InputError, msg=str(spellings))
+            # the error names both spellings, in either input order
+            self.assertIn("maxMemory", str(cause), msg=str(spellings))
+            self.assertIn("max_memory", str(cause), msg=str(spellings))
+            self.assertEqual(cache.get_calls, 0, msg=str(spellings))
 
     def _cache_cfg(self):
         cfg = WDL.runtime.config.Loader(self._logger, [])
@@ -2580,6 +2632,7 @@ class TestHintsEval(unittest.TestCase):
             hints {
                 max_cpu: n_threads * 2
                 max_memory: if n_threads > 4 then "32 GB" else "16 GB"
+                disk_spec: "/mnt/ssd"
                 aws: hints {
                     instance_type: "p5.48xlarge"
                     max_cpu: 96
@@ -2651,6 +2704,7 @@ class TestHintsEval(unittest.TestCase):
         ans = self._eval(task, call_inputs, env, stdlib)
         self.assertEqual(ans["max_cpu"], Value.Int(16))
         self.assertEqual(ans["max_memory"], Value.String("32 GB"))
+        self.assertEqual(ans["disk_spec"], Value.String("/mnt/ssd"))
         aws_val = ans["aws"]
         self.assertIsInstance(aws_val, Value.Struct)
         self.assertIsInstance(aws_val.type, Type.Object)
@@ -2675,7 +2729,10 @@ class TestHintsEval(unittest.TestCase):
     def test_eval_overrides_replace(self):
         # JSON overrides replace the declared value of their top-level key
         # wholesale (they do not deep-merge into it), and may supply hints
-        # the task doesn't declare
+        # the task doesn't declare. An object-valued override can no longer
+        # arrive through JSON (it's rejected while the inputs are parsed;
+        # see test_eval_override_errors), but supplied programmatically as
+        # a Value it replaces the declared value wholesale in the same way.
         _, task, wf, stdlib = self._fixture()
         call_inputs, env = self._call_env(
             task,
@@ -2687,14 +2744,20 @@ class TestHintsEval(unittest.TestCase):
                 "wf.analyze.n_threads": 8,
                 "wf.analyze.hints.max_cpu": 32,
                 "wf.analyze.hints.custom_new": "hello",
-                "wf.analyze.hints.disk_spec": {"/mnt/data": "SSD"},
             },
+        )
+        call_inputs = call_inputs.bind(
+            "hints.disk_spec",
+            Value.Struct(
+                Type.Object({"/mnt/data": Type.String()}),
+                {"/mnt/data": Value.String("SSD")},
+            ),
         )
         ans = self._eval(task, call_inputs, env, stdlib)
         self.assertEqual(ans["max_cpu"], Value.Int(32))
         self.assertEqual(ans["custom_new"], Value.String("hello"))
-        # an object-valued override arrives in the same Struct-of-Object
-        # shape as an evaluated declared hints object (cf. ans["aws"])
+        # the object-valued override has the same Struct-of-Object shape as
+        # an evaluated declared hints object (cf. ans["aws"])
         disk_spec = ans["disk_spec"]
         self.assertIsInstance(disk_spec, Value.Struct)
         self.assertIsInstance(disk_spec.type, Type.Object)
@@ -2707,14 +2770,19 @@ class TestHintsEval(unittest.TestCase):
         )
 
     def test_eval_override_errors(self):
-        # Overrides addressing a value below the top-level key, and overrides
-        # of keys declared with hints/input/output blocks, are input errors
-        # citing openwdl/wdl#773 (the spec is ambiguous about nested hint
-        # overrides; see the "Specifying / Overriding" spec section). The
-        # dotted-path overrides are rejected while the inputs are parsed
-        # (values_from_json); the block-key overrides parse into bindings,
-        # and are rejected when the hints are evaluated (for workflow runs,
-        # once at workflow startup instead -- see TestProcessHints).
+        # Overrides addressing a value below the top-level key are input
+        # errors citing chanzuckerberg/miniwdl#967 (the spec doesn't settle
+        # how nested hint overrides combine with declared values), rejected
+        # while the inputs are parsed (values_from_json).
+        # Object-valued overrides are likewise rejected while parsing,
+        # under the general rule against JSON objects in override values,
+        # whatever key they address. Overrides of keys declared with
+        # hints/input/output blocks can therefore reach hints evaluation
+        # only with a scalar value; they're rejected there, again citing
+        # chanzuckerberg/miniwdl#967 (for workflow runs, once at workflow
+        # startup instead -- see TestProcessHints). The same validation also guards overrides
+        # supplied programmatically as Values, bypassing launch-input
+        # parsing (see test_eval_dotted_override_raw_bindings).
         _, task, wf, stdlib = self._fixture()
         base_json = {
             "wf.p": {"name": "Joe", "cv": "data/cv.pdf"},
@@ -2730,20 +2798,28 @@ class TestHintsEval(unittest.TestCase):
             inputs_json.update(bad)
             with self.assertRaises(WDL.Error.InputError, msg=str(bad)) as ctx:
                 self._call_env(task, wf, stdlib, inputs_json)
-            self.assertIn("openwdl/wdl#773", str(ctx.exception), msg=str(bad))
-        block_overrides = [
-            # top-level key declared with a hints {} block
-            {"wf.analyze.hints.aws": {"instance_type": "p5.24xlarge"}},
-            # top-level key declared with an input {} block
-            {"wf.analyze.hints.inputs": {"data": {"localization_optional": True}}},
+            self.assertIn("chanzuckerberg/miniwdl#967", str(ctx.exception), msg=str(bad))
+        object_overrides = [
+            # an undeclared key: nothing but the value's shape can trigger
+            # the rejection
+            {"wf.analyze.hints.custom_map": {"/mnt/data": "SSD"}},
         ]
-        for bad in block_overrides:
+        for bad in object_overrides:
             inputs_json = dict(base_json)
             inputs_json.update(bad)
-            call_inputs, env = self._call_env(task, wf, stdlib, inputs_json)
             with self.assertRaises(WDL.Error.InputError, msg=str(bad)) as ctx:
+                self._call_env(task, wf, stdlib, inputs_json)
+            self.assertIn("aren't yet supported", str(ctx.exception), msg=str(bad))
+        # a scalar JSON override of a block-declared key parses into a
+        # binding, and is rejected when the hints are evaluated -- for both
+        # block kinds (a hints {} block, and an input {} block)
+        for key in ("wf.analyze.hints.aws", "wf.analyze.hints.inputs"):
+            inputs_json = dict(base_json)
+            inputs_json[key] = "x"
+            call_inputs, env = self._call_env(task, wf, stdlib, inputs_json)
+            with self.assertRaises(WDL.Error.InputError, msg=key) as ctx:
                 self._eval(task, call_inputs, env, stdlib)
-            self.assertIn("openwdl/wdl#773", str(ctx.exception), msg=str(bad))
+            self.assertIn("chanzuckerberg/miniwdl#967", str(ctx.exception), msg=key)
 
     def test_eval_aliases_normalized(self):
         # reserved hints' camelCase aliases are normalized to the snake_case
@@ -2801,7 +2877,7 @@ class TestHintsEval(unittest.TestCase):
         inputs = inputs.bind("hints.aws.instance_type", Value.String("p5.24xlarge"))
         with self.assertRaises(WDL.Error.InputError) as ctx:
             self._eval(task, inputs, Env.Bindings(), stdlib)
-        self.assertIn("openwdl/wdl#773", str(ctx.exception))
+        self.assertIn("chanzuckerberg/miniwdl#967", str(ctx.exception))
 
     def test_eval_override_supersedes_without_evaluating(self):
         # an override supersedes the declared expression without evaluating
