@@ -1433,3 +1433,25 @@ class Deprecated(Linter):
             and wdl_version_geq(_find_doc(obj).effective_wdl_version, WDLVersion.V1_1)
         ):
             self.add(obj, "replace 'object' with specific struct type [WDL >= 1.1]", obj.pos)
+        if isinstance(obj, Expr.Map) and obj.items:
+            # Map literal whose member values unify to String only by coercing the
+            # non-String members (e.g. {"cpu": 4, "memory": "16G"})
+            assert isinstance(obj.type, Type.Map)
+            if isinstance(obj.type.item_type[1], Type.String):
+                coerced = sorted(
+                    {
+                        str(v.type)
+                        for (_, v) in obj.items
+                        if not isinstance(v.type, (Type.String, Type.Any))
+                    }
+                )
+                if coerced:
+                    self.add(
+                        obj,
+                        "Map literal member value(s) of type "
+                        + ", ".join(coerced)
+                        + " will be coerced to String; make all the map values string"
+                        " literals, or define an appropriate struct"
+                        " [deprecated: chanzuckerberg/miniwdl#956]",
+                        obj.pos,
+                    )

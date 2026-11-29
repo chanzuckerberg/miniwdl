@@ -157,6 +157,122 @@ class Lint(unittest.TestCase):
         ]
         self.assertEqual([], lint)
 
+    def _map_literal_coercion_deprecations(self, source):
+        with tempfile.TemporaryDirectory(prefix="miniwdl_lint_test_") as testdir:
+            wdl = os.path.join(testdir, "test.wdl")
+            pathlib.Path(wdl).write_text(textwrap.dedent(source))
+            doc = WDL.load(wdl)
+            WDL.Lint._shellcheck_available = False
+            WDL.Lint.lint(doc, descend_imports=False)
+            return [
+                message
+                for _pos, lint_class, message, suppressed in WDL.Lint.collect(doc)
+                if lint_class == "Deprecated"
+                and message.startswith("Map literal member value(s)")
+                and not suppressed
+            ]
+
+    def test_map_literal_coercion_deprecation_mixed(self):
+        lint = self._map_literal_coercion_deprecations(
+            """
+            version 1.1
+            workflow w {
+                Map[String, String] m = {"cpu": 4, "memory": "16G"}
+            }
+            """
+        )
+        self.assertEqual(
+            [
+                "Map literal member value(s) of type Int will be coerced to String; make all the map values string literals, or define an appropriate struct [deprecated: chanzuckerberg/miniwdl#956]"
+            ],
+            lint,
+        )
+
+    def test_map_literal_coercion_deprecation_homogeneous_silent(self):
+        # no warning when the literal doesn't unify to String by coercion,
+        # nor for Any-typed member values
+        lint = self._map_literal_coercion_deprecations(
+            """
+            version 1.1
+            workflow w {
+                Map[String, String] all_string = {"a": "x", "b": "y"}
+                Map[String, Int] all_int = {"a": 1, "b": 2}
+                Map[String, Float] numeric_mix = {"a": 1, "b": 2.5}
+                Map[String, String] any_member = {"a": "x", "b": read_json("cfg.json")}
+                Map[String, String] from_var = all_string
+            }
+            """
+        )
+        self.assertEqual([], lint)
+
+    def test_map_literal_coercion_deprecation_file_member(self):
+        lint = self._map_literal_coercion_deprecations(
+            """
+            version 1.1
+            workflow w {
+                input {
+                    File f
+                }
+                Map[String, String] m = {"name": "x", "path": f}
+            }
+            """
+        )
+        self.assertEqual(
+            [
+                "Map literal member value(s) of type File will be coerced to String; make all the map values string literals, or define an appropriate struct [deprecated: chanzuckerberg/miniwdl#956]"
+            ],
+            lint,
+        )
+
+    def test_map_literal_coercion_deprecation_nested_once(self):
+        # one warning per mixed literal, wherever it appears in a larger expression
+        lint = self._map_literal_coercion_deprecations(
+            """
+            version 1.1
+            workflow w {
+                Array[Map[String, String]] arr = [{"cpu": 4, "memory": "16G"}]
+            }
+            """
+        )
+        self.assertEqual(
+            [
+                "Map literal member value(s) of type Int will be coerced to String; make all the map values string literals, or define an appropriate struct [deprecated: chanzuckerberg/miniwdl#956]"
+            ],
+            lint,
+        )
+
+    def test_map_literal_coercion_deprecation_runtime_attribute(self):
+        lint = self._map_literal_coercion_deprecations(
+            """
+            version 1.1
+            task t {
+                command <<<
+                    echo hi
+                >>>
+                runtime {
+                    resourceFallbackOrder: [
+                        {
+                            "acceleratorType": "GPU",
+                            "acceleratorCount": 1,
+                            "cpu": 2.5,
+                            "memory": "16G",
+                            "resourceWaitTimeoutInMin": 30
+                        }
+                    ]
+                }
+                output {
+                    String s = ""
+                }
+            }
+            """
+        )
+        self.assertEqual(
+            [
+                "Map literal member value(s) of type Float, Int will be coerced to String; make all the map values string literals, or define an appropriate struct [deprecated: chanzuckerberg/miniwdl#956]"
+            ],
+            lint,
+        )
+
 
 async def read_source(uri, path, importer_uri):
     if uri.startswith("http:") or uri.startswith("https:"):
@@ -534,7 +650,7 @@ class dxWDL(unittest.TestCase):
         "MissingVersion": 7,
         "UnboundDeclaration": 1,
         "UnverifiedStruct": 3,
-        "Deprecated": 5,
+        "Deprecated": 6,
         "UnexpectedRuntimeValue": 1,
         "ImportNewerWDL": 1,
         "NonStringKeyMapJSON": 7,
@@ -563,7 +679,7 @@ class Contrived(unittest.TestCase):
         "MissingVersion": 11,
         "UnboundDeclaration": 1,
         "UnverifiedStruct": 3,
-        "Deprecated": 6,
+        "Deprecated": 7,
         "UnexpectedRuntimeValue": 1,
         "ImportNewerWDL": 2,
         "NonStringKeyMapJSON": 7,
