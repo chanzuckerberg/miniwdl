@@ -3083,6 +3083,62 @@ class TestPerAttemptEvaluation(unittest.TestCase):
         self.assertEqual(len(warnings), 1)
         self.assertIn("first_attempt_only", warnings[0])
 
+    def test_plugin_replaced_opaque_entry_with_raising_metaclass_equality(self):
+        # the edit detection must not invoke equality even to classify a
+        # value by type (a tuple-membership check would): an existing
+        # entry holding an opaque value whose metaclass __eq__ raises,
+        # replaced by the plugin, is detected as a rebinding and the run
+        # proceeds
+        class RaisingEqMeta(type):
+            __hash__ = type.__hash__
+
+            def __eq__(cls, other):
+                raise AssertionError("metaclass equality must not be invoked")
+
+        class OpaqueValue(metaclass=RaisingEqMeta):
+            pass
+
+        orig_process_runtime = self.AttemptRecordingContainer.process_runtime
+
+        def planting_process_runtime(self, logger, runtime_eval):
+            orig_process_runtime(self, logger, runtime_eval)
+            self.runtime_values.setdefault("opaque_entry", OpaqueValue())
+
+        self.AttemptRecordingContainer.process_runtime = planting_process_runtime
+        self.addCleanup(
+            setattr,
+            self.AttemptRecordingContainer,
+            "process_runtime",
+            orig_process_runtime,
+        )
+
+        def my_plugin(cfg, logger, task, run_id, run_dir, **recv):
+            recv = yield recv
+            recv["container"].runtime_values["opaque_entry"] = "replaced"
+            recv = yield recv
+            yield recv
+
+        self.AttemptRecordingContainer.fail_until = 1
+        with self.assertLogs(self._logger, level="WARNING") as logs:
+            outputs = self._run_task(
+                """version development
+                task opaque {
+                    command <<< echo hi >>>
+                    output { String out = "done" }
+                    requirements { max_retries: 1 }
+                }
+                """,
+                plugins=[my_plugin],
+            )
+        self.assertEqual(outputs, {"out": "done"})
+        self.assertEqual(self.AttemptRecordingContainer.run_count, 2)
+        container = self.AttemptRecordingContainer.last_instance
+        self.assertIsNotNone(container)
+        self.assertEqual(container.runtime_values_at_run[0]["opaque_entry"], "replaced")
+        warnings = [o for o in logs.output if "were not reapplied on retry" in o]
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("opaque_entry", warnings[0])
+
     def test_plugin_added_large_entries_apply_to_first_attempt_only(self):
         # a shared (DAG-shaped) entry: 21 small lists whose expanded tree
         # has ~2**20 leaves, plus a wide list entry. The edit detection is

@@ -923,7 +923,12 @@ def _edited_runtime_value_names(before: dict[str, Any], after: dict[str, Any]) -
         b, a = before[key], after[key]
         if b is a:
             continue
-        if type(b) in (bool, int, float, str) and type(a) is type(b):
+        b_type = type(b)
+        # identity checks only: even classifying a value by its type must
+        # not invoke equality, which a custom metaclass could override
+        if (b_type is bool or b_type is int or b_type is float or b_type is str) and type(
+            a
+        ) is b_type:
             if b != a:
                 ans.add(key)
         else:
