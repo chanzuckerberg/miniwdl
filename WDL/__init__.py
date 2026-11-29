@@ -221,6 +221,30 @@ def parse_tasks(txt: str, version: str | None = None) -> list[Task]:
     return _parser.parse_tasks(txt, version)
 
 
+# Override values arrive as untyped JSON, with no declared WDL type to coerce a
+# structured value to. Without a fixed target type, its downstream behavior can't
+# be made predictable. Map literals make this worse by unifying member types
+# (coercing to String when members disagree) instead of preserving them. Reject
+# structured overrides until they can be given predictable semantics; see
+# chanzuckerberg/miniwdl#967.
+def _reject_override_objects(key: str, value_json: Any) -> None:
+    """
+    Reject an override value containing a JSON object at any depth.
+    """
+    stack = [value_json]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, dict):
+            raise Error.InputError(
+                f"override {key} contains a JSON object; overrides with objects as "
+                "values or nested in arrays aren't yet supported "
+                "(see chanzuckerberg/miniwdl#967). Declare compound values in the WDL "
+                "source instead."
+            )
+        if isinstance(item, list):
+            stack.extend(item)
+
+
 def values_from_json(
     values_json: dict[str, Any],
     available: Env.Bindings[Tree.Decl] | Env.Bindings[Type.Base],
@@ -247,6 +271,7 @@ def values_from_json(
                 key2 = key[len(namespace) :]
 
             ty = None
+            is_override = False
             if key2 in available:
                 ty = available[key2]
             else:
@@ -257,6 +282,7 @@ def values_from_json(
                 ):
                     # allow arbitrary keys under the override namespace
                     ty = Type.Any()
+                    is_override = True
 
                 if (
                     not ty
@@ -276,6 +302,8 @@ def values_from_json(
                 ty = ty.type.copy(optional=True) if ty.expr else ty.type
 
             assert isinstance(ty, Type.Base)
+            if is_override:
+                _reject_override_objects(key, value_json)
             try:
                 v = Value.from_json(ty, value_json)
                 try:
@@ -296,6 +324,18 @@ def values_from_json(
     return ans
 
 
+def _reject_dotted_hint_override(name: str) -> None:
+    # The WDL specification doesn't settle how an override of a value within a
+    # hint combines with the declared hint, so miniwdl doesn't commit to a
+    # reading yet; see chanzuckerberg/miniwdl#967.
+    if "." in name:
+        raise Error.InputError(
+            f"unsupported hint override '{name}': hint overrides address"
+            " top-level hint keys only; overriding a value within a hint is"
+            " not supported yet (see chanzuckerberg/miniwdl#967)"
+        )
+
+
 def _find_override_namespace(
     key_parts: list[str], placeholder_exists: Callable[[str], bool]
 ) -> tuple[str, int] | None:
@@ -314,17 +354,7 @@ def _find_override_namespace(
             and placeholder_exists(".".join(key_parts[:idx] + ["_" + override]))
         ):
             if override == "hints":
-                # A hint override may only address a top-level hint key. The
-                # WDL specification is ambiguous about nested hint overrides,
-                # so miniwdl does not commit to a reading while
-                # openwdl/wdl#773 is unresolved.
-                name = ".".join(key_parts[idx + 1 :])
-                if "." in name:
-                    raise Error.InputError(
-                        f"unsupported hint override '{name}': hint overrides address"
-                        " top-level hint keys only; overriding a value within a hint is"
-                        " not supported yet (see openwdl/wdl#773)"
-                    )
+                _reject_dotted_hint_override(".".join(key_parts[idx + 1 :]))
             return (override, idx)
     return None
 
