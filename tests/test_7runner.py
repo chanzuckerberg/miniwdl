@@ -2268,28 +2268,34 @@ class TestDirectoryIO(RunnerTestCase):
         self.assertEqual(got["requirements.memory"], "16G")
 
     def test_command_line_override_malformed_json_bounded(self):
-        # JSON text that defeats the decoder (nesting beyond the recursion
-        # limit, an integer beyond the digit limit) is an input error, not
-        # a traceback or a silent fallback to a string value. Set the
-        # interpreter limits explicitly, so the failures don't depend on
-        # ambient configuration.
+        # JSON text that defeats the decoder (an integer beyond the digit
+        # limit) is an input error, not a traceback or a silent fallback to
+        # a string value. Deeply nested JSON text is an input error only if
+        # the decoder actually hits its limits: newer Pythons parse nesting
+        # that older ones reject, and the resulting value (arrays all the
+        # way down, no objects) is a valid override. Either way, decoder
+        # trouble must never escape as a traceback. Set the interpreter
+        # limits explicitly, so the outcomes don't depend on ambient
+        # configuration.
         doc = self._override_fixture()
-        args = ["requirements.deep=" + "[" * 10000 + "]" * 10000]
-        if hasattr(sys, "set_int_max_str_digits"):
-            args.append('requirements.big={"a": ' + "1" * 5000 + "}")
+        deep = "requirements.deep=" + "[" * 10000 + "]" * 10000
         old_recursion_limit = sys.getrecursionlimit()
         sys.setrecursionlimit(2000)
         try:
+            try:
+                WDL.CLI.runner_input(doc, [deep], None, [], [])
+            except WDL.Error.InputError as exn:
+                # the decoder hit the recursion limit
+                self.assertIn("exceeds decoder limits", str(exn))
             if hasattr(sys, "set_int_max_str_digits"):
                 old_digit_limit = sys.get_int_max_str_digits()
                 sys.set_int_max_str_digits(1000)
-            try:
-                for arg in args:
+                try:
+                    arg = 'requirements.big={"a": ' + "1" * 5000 + "}"
                     with self.assertRaises(WDL.Error.InputError, msg=arg[:40]) as ctx:
                         WDL.CLI.runner_input(doc, [arg], None, [], [])
                     self.assertIn("exceeds decoder limits", str(ctx.exception), msg=arg[:40])
-            finally:
-                if hasattr(sys, "set_int_max_str_digits"):
+                finally:
                     sys.set_int_max_str_digits(old_digit_limit)
         finally:
             sys.setrecursionlimit(old_recursion_limit)
