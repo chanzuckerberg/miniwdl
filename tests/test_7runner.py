@@ -2203,8 +2203,7 @@ class TestDirectoryIO(RunnerTestCase):
         return WDL.load(os.path.join(self._dir, "override.wdl"))
 
     def test_input_json_override_object_rejected(self):
-        # requirements/runtime override values are read from untyped JSON, so they may
-        # not contain objects, at any depth
+        # override values may not contain objects, at any depth
         target = self._override_fixture().tasks[0]
         for key, value in [
             ("t.requirements.custom_map", {"a": 1}),
@@ -2218,7 +2217,10 @@ class TestDirectoryIO(RunnerTestCase):
                     target.available_inputs, target.name, json.dumps({key: value}), None, "/"
                 )
             self.assertIn(key, str(ctx.exception))
-            self.assertIn("JSON object", str(ctx.exception))
+            self.assertIn(
+                "contains a JSON object; overrides with nested objects aren't yet supported",
+                str(ctx.exception),
+            )
 
     def test_input_json_override_scalars_and_arrays_ok(self):
         # scalar and (nested) array-of-scalars overrides still apply, and a declared
@@ -2251,7 +2253,10 @@ class TestDirectoryIO(RunnerTestCase):
         ]:
             with self.assertRaises(WDL.Error.InputError) as ctx:
                 WDL.CLI.runner_input(doc, [arg], None, [], [])
-            self.assertIn("JSON object", str(ctx.exception))
+            self.assertIn(
+                "contains a JSON object; overrides with nested objects aren't yet supported",
+                str(ctx.exception),
+            )
 
         _target, env, _json = WDL.CLI.runner_input(
             doc, ["requirements.cpu=4", "requirements.memory=16G"], None, [], []

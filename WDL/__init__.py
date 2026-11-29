@@ -223,19 +223,18 @@ def parse_tasks(txt: str, version: str | None = None) -> list[Task]:
 
 def _reject_override_objects(key: str, value_json: Any) -> None:
     """
-    Reject a requirements/runtime override value containing a JSON object, at any depth.
+    Reject an override value containing a JSON object, at any depth.
 
-    Override values are read from untyped JSON, so an object has no declared type to be read
-    against; compound values belong in the WDL source, where they're typed and checked.
+    Overrides with nested objects aren't yet supported; compound values belong in the
+    WDL source, where they're typed and checked.
     """
     stack = [value_json]
     while stack:
         item = stack.pop()
         if isinstance(item, dict):
             raise Error.InputError(
-                f"override {key} contains a JSON object; requirements/runtime overrides are "
-                "read from untyped JSON, so an object has no declared type to be read "
-                "against — declare compound values in the WDL source instead"
+                f"override {key} contains a JSON object; overrides with nested objects "
+                "aren't yet supported — declare compound values in the WDL source instead"
             )
         if isinstance(item, list):
             stack.extend(item)
