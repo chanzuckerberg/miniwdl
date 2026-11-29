@@ -1061,13 +1061,17 @@ def runner_input(
             runner_input_help(target)
             raise Error.InputError(f"No such input to {target.name}: {buf[0]}")
 
-        if override_input:
-            # an override value supplied as JSON text is subject to the same restriction
-            # as in inputs JSON: it may not contain objects (see values_from_json)
+        # an override value supplied as JSON text is subject to the same restriction
+        # as in inputs JSON: it may not contain objects (see values_from_json)
+        if override_input and s_value.lstrip().startswith(("[", "{")):
             try:
                 json_value = json.loads(s_value)
-            except ValueError:
+            except json.JSONDecodeError:
                 json_value = None
+            except (RecursionError, ValueError) as exn:
+                raise Error.InputError(
+                    f"override {name}: JSON value exceeds decoder limits ({exn})"
+                ) from exn
             if isinstance(json_value, (dict, list)):
                 _reject_override_objects(name, json_value)
 

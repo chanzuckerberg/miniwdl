@@ -6,6 +6,7 @@ import tempfile
 import random
 import os
 import shutil
+import sys
 import time
 import multiprocessing
 import docker
@@ -2265,6 +2266,33 @@ class TestDirectoryIO(RunnerTestCase):
         got = {b.name: b.value.json for b in env}
         self.assertEqual(got["requirements.cpu"], 4)
         self.assertEqual(got["requirements.memory"], "16G")
+
+    def test_command_line_override_malformed_json_bounded(self):
+        # JSON text that defeats the decoder (nesting beyond the recursion
+        # limit, an integer beyond the digit limit) is an input error, not
+        # a traceback or a silent fallback to a string value. Set the
+        # interpreter limits explicitly, so the failures don't depend on
+        # ambient configuration.
+        doc = self._override_fixture()
+        args = ["requirements.deep=" + "[" * 10000 + "]" * 10000]
+        if hasattr(sys, "set_int_max_str_digits"):
+            args.append('requirements.big={"a": ' + "1" * 5000 + "}")
+        old_recursion_limit = sys.getrecursionlimit()
+        sys.setrecursionlimit(2000)
+        try:
+            if hasattr(sys, "set_int_max_str_digits"):
+                old_digit_limit = sys.get_int_max_str_digits()
+                sys.set_int_max_str_digits(1000)
+            try:
+                for arg in args:
+                    with self.assertRaises(WDL.Error.InputError, msg=arg[:40]) as ctx:
+                        WDL.CLI.runner_input(doc, [arg], None, [], [])
+                    self.assertIn("exceeds decoder limits", str(ctx.exception), msg=arg[:40])
+            finally:
+                if hasattr(sys, "set_int_max_str_digits"):
+                    sys.set_int_max_str_digits(old_digit_limit)
+        finally:
+            sys.setrecursionlimit(old_recursion_limit)
 
 
 class TestNoneLiteral(RunnerTestCase):
