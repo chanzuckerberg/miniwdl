@@ -157,6 +157,347 @@ class Lint(unittest.TestCase):
         ]
         self.assertEqual([], lint)
 
+    def _map_literal_coercion_deprecations(self, source):
+        with tempfile.TemporaryDirectory(prefix="miniwdl_lint_test_") as testdir:
+            wdl = os.path.join(testdir, "test.wdl")
+            pathlib.Path(wdl).write_text(textwrap.dedent(source))
+            doc = WDL.load(wdl)
+            WDL.Lint._shellcheck_available = False
+            WDL.Lint.lint(doc, descend_imports=False)
+            return [
+                message
+                for _pos, lint_class, message, suppressed in WDL.Lint.collect(doc)
+                if lint_class == "Deprecated"
+                and message.startswith("Map literal with mixed types:")
+                and not suppressed
+            ]
+
+    def test_map_literal_coercion_deprecation_mixed(self):
+        # The warning is independent of WDL version and key type.
+        lint = self._map_literal_coercion_deprecations(
+            """
+            version 1.0
+            workflow w {
+                Map[Int, String] m = {1: 4, 2: "16G"}
+            }
+            """
+        )
+        self.assertEqual(
+            [
+                "Map literal with mixed types: non-String values (Int) will be coerced to String in an upcoming miniwdl version; use string literals for all values or define a struct [deprecated: chanzuckerberg/miniwdl#956]"
+            ],
+            lint,
+        )
+
+    def test_map_literal_coercion_deprecation_homogeneous_silent(self):
+        # Only coercion to String within the literal counts; Any-typed values are exempt.
+        lint = self._map_literal_coercion_deprecations(
+            """
+            version 1.1
+            workflow w {
+                Map[String, String] all_string = {"a": "x", "b": "y"}
+                Map[String, Int] all_int = {"a": 1, "b": 2}
+                Map[String, Float] numeric_mix = {"a": 1, "b": 2.5}
+                Map[String, String] any_member = {"a": "x", "b": read_json("cfg.json")}
+                Map[String, String] int_declared_string = {"a": 1, "b": 2}
+                Map[String, String] from_var = all_string
+            }
+            """
+        )
+        self.assertEqual([], lint)
+
+    def test_map_literal_coercion_deprecation_file_member(self):
+        lint = self._map_literal_coercion_deprecations(
+            """
+            version 1.1
+            workflow w {
+                input {
+                    File f
+                }
+                Map[String, String] m = {"name": "x", "path": f}
+            }
+            """
+        )
+        self.assertEqual(
+            [
+                "Map literal with mixed types: non-String values (File) will be coerced to String in an upcoming miniwdl version; use string literals for all values or define a struct [deprecated: chanzuckerberg/miniwdl#956]"
+            ],
+            lint,
+        )
+
+    def test_map_literal_coercion_deprecation_nested_once(self):
+        # one warning per mixed literal, wherever it appears in a larger expression
+        lint = self._map_literal_coercion_deprecations(
+            """
+            version 1.1
+            workflow w {
+                Array[Map[String, String]] arr = [{"cpu": 4, "memory": "16G"}]
+            }
+            """
+        )
+        self.assertEqual(
+            [
+                "Map literal with mixed types: non-String values (Int) will be coerced to String in an upcoming miniwdl version; use string literals for all values or define a struct [deprecated: chanzuckerberg/miniwdl#956]"
+            ],
+            lint,
+        )
+
+    def test_map_literal_coercion_deprecation_runtime_attribute(self):
+        lint = self._map_literal_coercion_deprecations(
+            """
+            version 1.1
+            task t {
+                command <<<
+                    echo hi
+                >>>
+                runtime {
+                    resourceFallbackOrder: [
+                        {
+                            "acceleratorType": "GPU",
+                            "acceleratorCount": 1,
+                            "cpu": 2.5,
+                            "memory": "16G",
+                            "resourceWaitTimeoutInMin": 30
+                        }
+                    ]
+                }
+                output {
+                    String s = ""
+                }
+            }
+            """
+        )
+        self.assertEqual(
+            [
+                "Map literal with mixed types: non-String values (Float, Int) will be coerced to String in an upcoming miniwdl version; use string literals for all values or define a struct [deprecated: chanzuckerberg/miniwdl#956]"
+            ],
+            lint,
+        )
+
+    def test_map_literal_coercion_deprecation_nested_pair(self):
+        # coercions nested inside compound member values also count
+        lint = self._map_literal_coercion_deprecations(
+            """
+            version 1.1
+            workflow w {
+                Map[String, Pair[String, String]] m = {"a": (1, "x"), "b": ("2", "y")}
+            }
+            """
+        )
+        self.assertEqual(
+            [
+                "Map literal with mixed types: non-String values (Int) will be coerced to String in an upcoming miniwdl version; use string literals for all values or define a struct [deprecated: chanzuckerberg/miniwdl#956]"
+            ],
+            lint,
+        )
+
+    def test_map_literal_coercion_deprecation_nested_array_and_map(self):
+        # array items, nested map values, and nested map keys
+        lint = self._map_literal_coercion_deprecations(
+            """
+            version 1.1
+            workflow w {
+                Map[String, Array[String]] a = {"x": [1, 2], "y": ["s"]}
+                Map[String, Map[String, String]] n = {"x": {"k": 1}, "y": {"k": "s"}}
+                Map[String, Map[String, String]] nk = {"x": {1: "v"}, "y": {"k": "v"}}
+            }
+            """
+        )
+        self.assertEqual(
+            [
+                "Map literal with mixed types: non-String values (Int) will be coerced to String in an upcoming miniwdl version; use string literals for all values or define a struct [deprecated: chanzuckerberg/miniwdl#956]",
+                "Map literal with mixed types: non-String values (Int) will be coerced to String in an upcoming miniwdl version; use string literals for all values or define a struct [deprecated: chanzuckerberg/miniwdl#956]",
+                "Map literal with mixed types: non-String values (Int) will be coerced to String in an upcoming miniwdl version; use string literals for all values or define a struct [deprecated: chanzuckerberg/miniwdl#956]",
+            ],
+            lint,
+        )
+
+    def test_map_literal_coercion_deprecation_compound_wholesale(self):
+        # an Array member alongside a String member: the whole array is coerced
+        lint = self._map_literal_coercion_deprecations(
+            """
+            version 1.1
+            workflow w {
+                Map[String, String] m = {"a": [1], "b": "s"}
+            }
+            """
+        )
+        self.assertEqual(
+            [
+                "Map literal with mixed types: non-String values (Array[Int]+) will be coerced to String in an upcoming miniwdl version; use string literals for all values or define a struct [deprecated: chanzuckerberg/miniwdl#956]"
+            ],
+            lint,
+        )
+
+    def test_map_literal_coercion_deprecation_nested_silent(self):
+        # Numeric widening, nested Any positions, and same-type structs stay silent.
+        lint = self._map_literal_coercion_deprecations(
+            """
+            version 1.1
+            struct S {
+                Int x
+            }
+            workflow w {
+                input {
+                    S s1
+                    S s2
+                }
+                Map[String, Pair[Boolean, Float]] p = {"a": (true, 1), "b": (false, 2.5)}
+                Map[String, Array[Float]] a = {"x": [1, 2], "y": [1.5]}
+                Map[String, Array[String]] any_items = {"x": [read_json("cfg.json"), 2], "y": ["s"]}
+                Map[String, S] structs = {"a": s1, "b": s2}
+            }
+            """
+        )
+        self.assertEqual([], lint)
+
+    def test_map_literal_coercion_deprecation_object_to_map(self):
+        # an object literal member coerced to the literal's Map value type has
+        # its field values converted too
+        lint = self._map_literal_coercion_deprecations(
+            """
+            version 1.1
+            workflow w {
+                Map[String, Map[String, String]] m = {"a": {"k": "s"}, "b": object {k: 1}}
+            }
+            """
+        )
+        self.assertEqual(
+            [
+                "Map literal with mixed types: non-String values (Int) will be coerced to String in an upcoming miniwdl version; use string literals for all values or define a struct [deprecated: chanzuckerberg/miniwdl#956]"
+            ],
+            lint,
+        )
+
+    def test_map_literal_coercion_deprecation_object_to_struct(self):
+        # An object-to-struct coercion can stringify a matching field.
+        lint = self._map_literal_coercion_deprecations(
+            """
+            version 1.1
+            struct S {
+                String k
+            }
+            workflow w {
+                input {
+                    S s
+                }
+                Map[String, S] m = {"a": s, "b": object {k: 1}}
+            }
+            """
+        )
+        self.assertEqual(
+            [
+                "Map literal with mixed types: non-String values (Int) will be coerced to String in an upcoming miniwdl version; use string literals for all values or define a struct [deprecated: chanzuckerberg/miniwdl#956]"
+            ],
+            lint,
+        )
+
+    def test_map_literal_coercion_deprecation_map_to_struct(self):
+        # A map entry can stringify when it initializes a struct field.
+        lint = self._map_literal_coercion_deprecations(
+            """
+            version 1.1
+            struct S {
+                String k
+            }
+            workflow w {
+                input {
+                    S s
+                }
+                Map[String, S] m = {"a": s, "b": {"k": 1}}
+            }
+            """
+        )
+        self.assertEqual(
+            [
+                "Map literal with mixed types: non-String values (Int) will be coerced to String in an upcoming miniwdl version; use string literals for all values or define a struct [deprecated: chanzuckerberg/miniwdl#956]"
+            ],
+            lint,
+        )
+
+    def test_map_literal_coercion_deprecation_nonliteral_map_to_struct(self):
+        # Unknown keys don't prevent a warning for a possible Int-to-String coercion.
+        lint = self._map_literal_coercion_deprecations(
+            """
+            version 1.1
+            struct S {
+                String k
+            }
+            workflow w {
+                input {
+                    S s
+                    Map[String, Int] src
+                }
+                Map[String, S] m = {"a": s, "b": src}
+            }
+            """
+        )
+        self.assertEqual(
+            [
+                "Map literal with mixed types: non-String values (Int) will be coerced to String in an upcoming miniwdl version; use string literals for all values or define a struct [deprecated: chanzuckerberg/miniwdl#956]"
+            ],
+            lint,
+        )
+
+    def test_map_literal_coercion_deprecation_nonliteral_map_to_struct_silent(self):
+        # An N entry for label would be rejected rather than stringified, and
+        # the T map can never satisfy the required req field.
+        lint = self._map_literal_coercion_deprecations(
+            """
+            version 1.1
+            struct N {
+                Int n
+            }
+            struct S {
+                N payload
+                String? label
+            }
+            struct T {
+                Pair[Int, Int] req
+                String label
+            }
+            workflow w {
+                input {
+                    S s
+                    Map[String, N] src
+                    T t
+                    Map[String, Int] isrc
+                }
+                Map[String, S] m = {"a": s, "b": src}
+                Map[String, T] m2 = {"a": t, "b": isrc}
+            }
+            """
+        )
+        self.assertEqual([], lint)
+
+    def test_map_literal_coercion_deprecation_struct_to_struct(self):
+        # a struct member coerced to a different struct type has its field
+        # values converted to the target struct members' types
+        lint = self._map_literal_coercion_deprecations(
+            """
+            version 1.2
+            struct S {
+                String k
+            }
+            struct N {
+                Int k
+            }
+            workflow w {
+                input {
+                    S s
+                    N n
+                }
+                Map[String, S] m = {"a": s, "b": n}
+            }
+            """
+        )
+        self.assertEqual(
+            [
+                "Map literal with mixed types: non-String values (Int) will be coerced to String in an upcoming miniwdl version; use string literals for all values or define a struct [deprecated: chanzuckerberg/miniwdl#956]"
+            ],
+            lint,
+        )
+
 
 async def read_source(uri, path, importer_uri):
     if uri.startswith("http:") or uri.startswith("https:"):
@@ -534,7 +875,7 @@ class dxWDL(unittest.TestCase):
         "MissingVersion": 7,
         "UnboundDeclaration": 1,
         "UnverifiedStruct": 3,
-        "Deprecated": 5,
+        "Deprecated": 6,
         "UnexpectedRuntimeValue": 1,
         "ImportNewerWDL": 1,
         "NonStringKeyMapJSON": 7,
@@ -563,7 +904,7 @@ class Contrived(unittest.TestCase):
         "MissingVersion": 11,
         "UnboundDeclaration": 1,
         "UnverifiedStruct": 3,
-        "Deprecated": 6,
+        "Deprecated": 7,
         "UnexpectedRuntimeValue": 1,
         "ImportNewerWDL": 2,
         "NonStringKeyMapJSON": 7,
