@@ -20,6 +20,7 @@ from shlex import quote as shellquote
 import argcomplete
 
 from . import (
+    _reject_override_objects,
     Call,
     Conditional,
     Decl,
@@ -1043,6 +1044,7 @@ def runner_input(
 
         # find corresponding input declaration
         decl = available_inputs.get(name)
+        override_input = False
 
         if not decl:
             # allow arbitrary runtime/requirements/hints overrides (WDL 1.2)
@@ -1053,10 +1055,21 @@ def runner_input(
             if found_override:
                 override, runtime_idx = found_override
                 decl = available_inputs.get(".".join(nmparts[:runtime_idx] + ["_" + override]))
+            override_input = decl is not None
 
         if not decl:
             runner_input_help(target)
             raise Error.InputError(f"No such input to {target.name}: {buf[0]}")
+
+        if override_input:
+            # an override value supplied as JSON text is subject to the same restriction
+            # as in inputs JSON: it may not contain objects (see values_from_json)
+            try:
+                json_value = json.loads(s_value)
+            except ValueError:
+                json_value = None
+            if isinstance(json_value, (dict, list)):
+                _reject_override_objects(name, json_value)
 
         # create a Value based on the expected type
         v = runner_input_value(s_value, decl.type, downloadable, root)

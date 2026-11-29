@@ -2179,6 +2179,87 @@ class TestDirectoryIO(RunnerTestCase):
         assert len(logs.records) == 1
         assert "deprecated" in logs.records[0].getMessage()
 
+    def _override_fixture(self):
+        # task with a declared Map input, for requirements/runtime override tests
+        with open(os.path.join(self._dir, "override.wdl"), mode="w") as outfile:
+            outfile.write(
+                R"""
+                version 1.2
+                task t {
+                    input {
+                        Map[String, Int] m = {}
+                        Int x = 1
+                    }
+                    command { echo "hi" }
+                    output {
+                        String o = "done"
+                    }
+                    requirements {
+                        cpu: 1
+                    }
+                }
+                """
+            )
+        return WDL.load(os.path.join(self._dir, "override.wdl"))
+
+    def test_input_json_override_object_rejected(self):
+        # requirements/runtime override values are read from untyped JSON, so they may
+        # not contain objects, at any depth
+        target = self._override_fixture().tasks[0]
+        for key, value in [
+            ("t.requirements.custom_map", {"a": 1}),
+            ("t.runtime.custom_map", {"a": 1}),
+            # the array-of-maps case: object nested inside an array
+            ("t.requirements.fallback_order", [{"cpu": 4, "memory": "16G"}]),
+            ("t.requirements.deep", [[{"a": 1}]]),
+        ]:
+            with self.assertRaises(WDL.Error.InputError) as ctx:
+                WDL.CLI.runner_input_json_file(
+                    target.available_inputs, target.name, json.dumps({key: value}), None, "/"
+                )
+            self.assertIn(key, str(ctx.exception))
+            self.assertIn("JSON object", str(ctx.exception))
+
+    def test_input_json_override_scalars_and_arrays_ok(self):
+        # scalar and (nested) array-of-scalars overrides still apply, and a declared
+        # Map input in the same inputs JSON is still read against its declared type
+        target = self._override_fixture().tasks[0]
+        payload = {
+            "t.m": {"a": 1, "b": 2},
+            "t.requirements.cpu": 4,
+            "t.requirements.memory": "16G",
+            "t.requirements.zones": ["us-east", "us-west"],
+            "t.requirements.matrix": [[1, 2], [3]],
+        }
+        env = WDL.CLI.runner_input_json_file(
+            target.available_inputs, target.name, json.dumps(payload), None, "/"
+        )
+        got = {b.name: b.value.json for b in env}
+        self.assertEqual(got["m"], {"a": 1, "b": 2})
+        self.assertEqual(got["requirements.cpu"], 4)
+        self.assertEqual(got["requirements.memory"], "16G")
+        self.assertEqual(got["requirements.zones"], ["us-east", "us-west"])
+        self.assertEqual(got["requirements.matrix"], [[1, 2], [3]])
+
+    def test_command_line_override_object_rejected(self):
+        # the same restriction applies to overrides supplied as name=value on the
+        # command line, in JSON text form
+        doc = self._override_fixture()
+        for arg in [
+            'requirements.custom_map={"a": 1}',
+            'requirements.fallback_order=[{"cpu": 4}]',
+        ]:
+            with self.assertRaises(WDL.Error.InputError) as ctx:
+                WDL.CLI.runner_input(doc, [arg], None, [], [])
+            self.assertIn("JSON object", str(ctx.exception))
+
+        _target, env, _json = WDL.CLI.runner_input(
+            doc, ["requirements.cpu=4", "requirements.memory=16G"], None, [], []
+        )
+        got = {b.name: b.value.json for b in env}
+        self.assertEqual(got["requirements.cpu"], 4)
+        self.assertEqual(got["requirements.memory"], "16G")
+
 
 class TestNoneLiteral(RunnerTestCase):
     def test_none_eval(self):

@@ -221,6 +221,26 @@ def parse_tasks(txt: str, version: str | None = None) -> list[Task]:
     return _parser.parse_tasks(txt, version)
 
 
+def _reject_override_objects(key: str, value_json: Any) -> None:
+    """
+    Reject a requirements/runtime override value containing a JSON object, at any depth.
+
+    Override values are read from untyped JSON, so an object has no declared type to be read
+    against; compound values belong in the WDL source, where they're typed and checked.
+    """
+    stack = [value_json]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, dict):
+            raise Error.InputError(
+                f"override {key} contains a JSON object; requirements/runtime overrides are "
+                "read from untyped JSON, so an object has no declared type to be read "
+                "against — declare compound values in the WDL source instead"
+            )
+        if isinstance(item, list):
+            stack.extend(item)
+
+
 def values_from_json(
     values_json: dict[str, Any],
     available: Env.Bindings[Tree.Decl] | Env.Bindings[Type.Base],
@@ -247,6 +267,7 @@ def values_from_json(
                 key2 = key[len(namespace) :]
 
             ty = None
+            is_override = False
             if key2 in available:
                 ty = available[key2]
             else:
@@ -257,6 +278,7 @@ def values_from_json(
                 ):
                     # allow arbitrary keys under the override namespace
                     ty = Type.Any()
+                    is_override = True
 
                 if (
                     not ty
@@ -276,6 +298,8 @@ def values_from_json(
                 ty = ty.type.copy(optional=True) if ty.expr else ty.type
 
             assert isinstance(ty, Type.Base)
+            if is_override:
+                _reject_override_objects(key, value_json)
             try:
                 v = Value.from_json(ty, value_json)
                 try:
