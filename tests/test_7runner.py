@@ -2202,6 +2202,14 @@ class TestDirectoryIO(RunnerTestCase):
             )
         return WDL.load(os.path.join(self._dir, "override.wdl"))
 
+    def _assert_override_object_rejected(self, ctx, key):
+        # pin the full diagnostic: the override key, the restriction, and the remedy
+        self.assertIn(
+            f"override {key} contains a JSON object; overrides with nested objects aren't "
+            "yet supported — declare compound values in the WDL source instead",
+            str(ctx.exception),
+        )
+
     def test_input_json_override_object_rejected(self):
         # override values may not contain objects, at any depth
         target = self._override_fixture().tasks[0]
@@ -2216,11 +2224,7 @@ class TestDirectoryIO(RunnerTestCase):
                 WDL.CLI.runner_input_json_file(
                     target.available_inputs, target.name, json.dumps({key: value}), None, "/"
                 )
-            self.assertIn(key, str(ctx.exception))
-            self.assertIn(
-                "contains a JSON object; overrides with nested objects aren't yet supported",
-                str(ctx.exception),
-            )
+            self._assert_override_object_rejected(ctx, key)
 
     def test_input_json_override_scalars_and_arrays_ok(self):
         # scalar and (nested) array-of-scalars overrides still apply, and a declared
@@ -2253,10 +2257,7 @@ class TestDirectoryIO(RunnerTestCase):
         ]:
             with self.assertRaises(WDL.Error.InputError) as ctx:
                 WDL.CLI.runner_input(doc, [arg], None, [], [])
-            self.assertIn(
-                "contains a JSON object; overrides with nested objects aren't yet supported",
-                str(ctx.exception),
-            )
+            self._assert_override_object_rejected(ctx, arg.split("=", 1)[0])
 
         _target, env, _json = WDL.CLI.runner_input(
             doc, ["requirements.cpu=4", "requirements.memory=16G"], None, [], []

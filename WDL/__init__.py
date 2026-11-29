@@ -224,9 +224,6 @@ def parse_tasks(txt: str, version: str | None = None) -> list[Task]:
 def _reject_override_objects(key: str, value_json: Any) -> None:
     """
     Reject an override value containing a JSON object, at any depth.
-
-    Overrides with nested objects aren't yet supported; compound values belong in the
-    WDL source, where they're typed and checked.
     """
     stack = [value_json]
     while stack:
