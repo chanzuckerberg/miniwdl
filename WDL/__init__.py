@@ -225,7 +225,8 @@ def parse_tasks(txt: str, version: str | None = None) -> list[Task]:
 # structured value to. Without a fixed target type, its downstream behavior can't
 # be made predictable. Map literals make this worse by unifying member types
 # (coercing to String when members disagree) instead of preserving them. Reject
-# structured overrides until they can be given predictable semantics.
+# structured overrides until they can be given predictable semantics; see
+# chanzuckerberg/miniwdl#967.
 def _reject_override_objects(key: str, value_json: Any) -> None:
     """
     Reject an override value containing a JSON object at any depth.
@@ -236,8 +237,9 @@ def _reject_override_objects(key: str, value_json: Any) -> None:
         if isinstance(item, dict):
             raise Error.InputError(
                 f"override {key} contains a JSON object; overrides with objects as "
-                "values or nested in arrays aren't yet supported. Declare compound "
-                "values in the WDL source instead."
+                "values or nested in arrays aren't yet supported "
+                "(see chanzuckerberg/miniwdl#967). Declare compound values in the WDL "
+                "source instead."
             )
         if isinstance(item, list):
             stack.extend(item)
@@ -323,14 +325,14 @@ def values_from_json(
 
 
 def _reject_dotted_hint_override(name: str) -> None:
-    # The WDL specification is ambiguous about nested hint overrides, so
-    # miniwdl does not commit to a reading while openwdl/wdl#773 is
-    # unresolved.
+    # The WDL specification doesn't settle how an override of a value within a
+    # hint combines with the declared hint, so miniwdl doesn't commit to a
+    # reading yet; see chanzuckerberg/miniwdl#967.
     if "." in name:
         raise Error.InputError(
             f"unsupported hint override '{name}': hint overrides address"
             " top-level hint keys only; overriding a value within a hint is"
-            " not supported yet (see openwdl/wdl#773)"
+            " not supported yet (see chanzuckerberg/miniwdl#967)"
         )
 
 

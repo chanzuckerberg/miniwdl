@@ -2206,8 +2206,8 @@ class TestDirectoryIO(RunnerTestCase):
     def _assert_override_object_rejected(self, ctx, key):
         self.assertIn(
             f"override {key} contains a JSON object; overrides with objects as values "
-            "or nested in arrays aren't yet supported. Declare compound values in the "
-            "WDL source instead.",
+            "or nested in arrays aren't yet supported (see chanzuckerberg/miniwdl#967). "
+            "Declare compound values in the WDL source instead.",
             str(ctx.exception),
         )
 
@@ -2989,10 +2989,10 @@ class TestHintsCLIInputs(unittest.TestCase):
         # for JSON, and by runner_input for the command line
         with self.assertRaises(WDL.Error.InputError) as ctx:
             json_call_inputs("t.hints.aws.instance_type", "p5.24xlarge")
-        self.assertIn("openwdl/wdl#773", str(ctx.exception))
+        self.assertIn("chanzuckerberg/miniwdl#967", str(ctx.exception))
         with self.assertRaises(WDL.Error.InputError) as ctx:
             cli_call_inputs("t.hints.aws.instance_type=p5.24xlarge")
-        self.assertIn("openwdl/wdl#773", str(ctx.exception))
+        self.assertIn("chanzuckerberg/miniwdl#967", str(ctx.exception))
 
 
 class MiscRegressionTests(RunnerTestCase):

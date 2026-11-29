@@ -1908,7 +1908,7 @@ class TestProcessHints(unittest.TestCase):
         # earlier, while the inputs JSON is parsed.)
         with self.assertRaises(WDL.Error.InputError) as ctx:
             self._run_workflow({"wf.t2.hints.aws": "m5.large"})
-        self.assertIn("openwdl/wdl#773", str(ctx.exception))
+        self.assertIn("chanzuckerberg/miniwdl#967", str(ctx.exception))
         self.assertIsNone(self.RecordingContainer.last_instance)
         self.assertEqual(self.RecordingContainer.run_count, 0)
 
@@ -1954,7 +1954,7 @@ class TestProcessHints(unittest.TestCase):
         )
         with self.assertRaises(WDL.Error.InputError) as ctx:
             WDL.runtime.workflow.run_local_workflow(self._cfg, wf, inputs, run_dir=self._dir)
-        self.assertIn("openwdl/wdl#773", str(ctx.exception))
+        self.assertIn("chanzuckerberg/miniwdl#967", str(ctx.exception))
         self.assertIsNone(self.RecordingContainer.last_instance)
         self.assertEqual(self.RecordingContainer.run_count, 0)
 
@@ -2362,16 +2362,16 @@ class TestHintsEval(unittest.TestCase):
 
     def test_eval_override_errors(self):
         # Overrides addressing a value below the top-level key are input
-        # errors citing openwdl/wdl#773 (the spec is ambiguous about nested
-        # hint overrides; see the "Specifying / Overriding" spec section),
-        # rejected while the inputs are parsed (values_from_json).
+        # errors citing chanzuckerberg/miniwdl#967 (the spec doesn't settle
+        # how nested hint overrides combine with declared values), rejected
+        # while the inputs are parsed (values_from_json).
         # Object-valued overrides are likewise rejected while parsing,
         # under the general rule against JSON objects in override values,
         # whatever key they address. Overrides of keys declared with
         # hints/input/output blocks can therefore reach hints evaluation
         # only with a scalar value; they're rejected there, again citing
-        # #773 (for workflow runs, once at workflow startup instead -- see
-        # TestProcessHints). The same validation also guards overrides
+        # chanzuckerberg/miniwdl#967 (for workflow runs, once at workflow
+        # startup instead -- see TestProcessHints). The same validation also guards overrides
         # supplied programmatically as Values, bypassing launch-input
         # parsing (see test_eval_dotted_override_raw_bindings).
         _, task, wf, stdlib = self._fixture()
@@ -2389,7 +2389,7 @@ class TestHintsEval(unittest.TestCase):
             inputs_json.update(bad)
             with self.assertRaises(WDL.Error.InputError, msg=str(bad)) as ctx:
                 self._call_env(task, wf, stdlib, inputs_json)
-            self.assertIn("openwdl/wdl#773", str(ctx.exception), msg=str(bad))
+            self.assertIn("chanzuckerberg/miniwdl#967", str(ctx.exception), msg=str(bad))
         object_overrides = [
             # an undeclared key: nothing but the value's shape can trigger
             # the rejection
@@ -2410,7 +2410,7 @@ class TestHintsEval(unittest.TestCase):
             call_inputs, env = self._call_env(task, wf, stdlib, inputs_json)
             with self.assertRaises(WDL.Error.InputError, msg=key) as ctx:
                 self._eval(task, call_inputs, env, stdlib)
-            self.assertIn("openwdl/wdl#773", str(ctx.exception), msg=key)
+            self.assertIn("chanzuckerberg/miniwdl#967", str(ctx.exception), msg=key)
 
     def test_eval_aliases_normalized(self):
         # reserved hints' camelCase aliases are normalized to the snake_case
@@ -2468,7 +2468,7 @@ class TestHintsEval(unittest.TestCase):
         inputs = inputs.bind("hints.aws.instance_type", Value.String("p5.24xlarge"))
         with self.assertRaises(WDL.Error.InputError) as ctx:
             self._eval(task, inputs, Env.Bindings(), stdlib)
-        self.assertIn("openwdl/wdl#773", str(ctx.exception))
+        self.assertIn("chanzuckerberg/miniwdl#967", str(ctx.exception))
 
     def test_eval_override_supersedes_without_evaluating(self):
         # an override supersedes the declared expression without evaluating

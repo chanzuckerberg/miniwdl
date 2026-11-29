@@ -805,7 +805,7 @@ def _validate_hint_override_names(
             raise Error.InputError(
                 f"unsupported hint override '{name}': the '{name}' hint is declared"
                 f" with a {kind} {{ ... }} block, which cannot be overridden yet"
-                " (see openwdl/wdl#773)"
+                " (see chanzuckerberg/miniwdl#967)"
             )
 
 
