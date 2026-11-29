@@ -20,7 +20,6 @@ from shlex import quote as shellquote
 import argcomplete
 
 from . import (
-    _reject_override_objects,
     Call,
     Conditional,
     Decl,
@@ -36,6 +35,7 @@ from . import (
     Workflow,
     Zip,
     _find_override_namespace,
+    _reject_override_objects,
     copy_source,
     load,
     parse_document,
