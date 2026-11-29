@@ -2731,51 +2731,78 @@ class TestPerAttemptEvaluation(unittest.TestCase):
         self.assertIn("task.previous", str(ctx.exception.__cause__))
         self.assertEqual(self.AttemptRecordingContainer.run_count, 1)
 
+    def _capture_plugin_edit_warnings(self):
+        # returns a list collecting, for each "plugin runtime edits not
+        # reapplied" warning logged under this test's logger, the rendered
+        # message and the number of task commands run at the moment it was
+        # logged -- pinning that the warning fires once, at the first retry
+        # refresh, not before the first attempt or on a later retry
+        captured = []
+
+        def _emit(record):
+            message = record.getMessage()
+            if "were not reapplied on retry" in message:
+                captured.append((message, self.AttemptRecordingContainer.run_count))
+
+        handler = logging.Handler(level=logging.WARNING)
+        handler.emit = _emit
+        self._logger.addHandler(handler)
+        self.addCleanup(self._logger.removeHandler, handler)
+        return captured
+
     def test_plugin_runtime_edits_apply_to_first_attempt_only(self):
         # a plugin that processes the task's inputs, command, and outputs
-        # (the "task" entry-point plugin kind; not a container backend) is
-        # consulted only on the first attempt: its edits to
-        # container.runtime_values apply to that attempt, while a retry
-        # refresh rebuilds runtime_values from the re-evaluated expressions
-        # -- and logs a warning naming the dropped edits, rather than
-        # dropping them silently
+        # (the "task" entry-point plugin kind; not a container backend)
+        # processes the command and container only on the first attempt:
+        # its edits to container.runtime_values apply to that attempt,
+        # while a retry refresh rebuilds runtime_values from the
+        # re-evaluated expressions -- and logs a warning naming the
+        # dropped edits, rather than dropping them silently
         def my_plugin(cfg, logger, task, run_id, run_dir, **recv):
             recv = yield recv
             recv["container"].runtime_values["plugin_marker"] = "kept"
             recv["container"].runtime_values["memory_reservation"] = 424242
+            del recv["container"].runtime_values["first_attempt_only"]
             recv = yield recv
             yield recv
 
         self.AttemptRecordingContainer.fail_until = 1
-        with self.assertLogs(self._logger, level="WARNING") as logs:
-            outputs = self._run_task(
-                """version development
-                task retrying {
-                    command <<< echo hi >>>
-                    output { String out = "done" }
-                    requirements {
-                        memory: 256 * (2 ** task.attempt)
-                        max_retries: 1
-                    }
+        captured_warnings = self._capture_plugin_edit_warnings()
+        outputs = self._run_task(
+            """version development
+            task retrying {
+                command <<< echo hi >>>
+                output { String out = "done" }
+                requirements {
+                    memory: 256 * (2 ** task.attempt)
+                    max_retries: 1
                 }
-                """,
-                plugins=[my_plugin],
-            )
+            }
+            """,
+            plugins=[my_plugin],
+        )
         self.assertEqual(outputs, {"out": "done"})
         container = self.AttemptRecordingContainer.last_instance
         self.assertIsNotNone(container)
-        # the first attempt ran with the plugin's values in place
+        # the first attempt ran with the plugin's values in place (and the
+        # entry it removed already gone)
         self.assertEqual(container.runtime_values_at_run[0]["plugin_marker"], "kept")
         self.assertEqual(container.runtime_values_at_run[0]["memory_reservation"], 424242)
+        self.assertNotIn("first_attempt_only", container.runtime_values_at_run[0])
         # on the retry, runtime_values were rebuilt from the re-evaluated
         # expressions: the marker is gone and memory is the fresh value
         self.assertNotIn("plugin_marker", container.runtime_values_at_run[1])
         self.assertEqual(container.runtime_values_at_run[1]["memory_reservation"], 512)
-        # the dropped edits were named in exactly one warning
-        warnings = [o for o in logs.output if "do not carry into reevaluated attempts" in o]
-        self.assertEqual(len(warnings), 1)
-        self.assertIn("plugin_marker", warnings[0])
-        self.assertIn("memory_reservation", warnings[0])
+        # the dropped edits -- added, changed, and removed entries alike --
+        # were named in exactly one warning, logged at the first retry
+        # refresh (after one command run, before the second)
+        self.assertEqual(len(captured_warnings), 1)
+        warning_message, warning_run_count = captured_warnings[0]
+        self.assertIn(
+            'runtime_values: ["first_attempt_only", "memory_reservation", "plugin_marker"]',
+            warning_message,
+        )
+        self.assertEqual(warning_run_count, 1)
 
     def test_plugin_runtime_edit_dropped_on_retries_task_previous_unaffected(self):
         # across three attempts: the first attempt runs with the plugin's
@@ -2791,21 +2818,21 @@ class TestPerAttemptEvaluation(unittest.TestCase):
             yield recv
 
         self.AttemptRecordingContainer.fail_until = 99
-        with self.assertLogs(self._logger, level="WARNING") as logs:
-            with self.assertRaises(WDL.runtime.RunFailed):
-                self._run_task(
-                    """version development
-                    task edited {
-                        command <<< echo hi >>>
-                        output { String out = "done" }
-                        requirements {
-                            memory: 256 * (2 ** task.attempt)
-                            max_retries: 2
-                        }
+        captured_warnings = self._capture_plugin_edit_warnings()
+        with self.assertRaises(WDL.runtime.RunFailed):
+            self._run_task(
+                """version development
+                task edited {
+                    command <<< echo hi >>>
+                    output { String out = "done" }
+                    requirements {
+                        memory: 256 * (2 ** task.attempt)
+                        max_retries: 2
                     }
-                    """,
-                    plugins=[my_plugin],
-                )
+                }
+                """,
+                plugins=[my_plugin],
+            )
         container = self.AttemptRecordingContainer.last_instance
         self.assertIsNotNone(container)
         self.assertEqual(
@@ -2814,9 +2841,11 @@ class TestPerAttemptEvaluation(unittest.TestCase):
         )
         self.assertEqual(container.struct_at_run, [(0, None), (1, 256), (2, 512)])
         self.assertEqual(self.AttemptRecordingContainer.run_count, 3)
-        warnings = [o for o in logs.output if "do not carry into reevaluated attempts" in o]
-        self.assertEqual(len(warnings), 1)
-        self.assertIn("memory_reservation", warnings[0])
+        # one warning, logged at the first retry refresh, not the second
+        self.assertEqual(len(captured_warnings), 1)
+        warning_message, warning_run_count = captured_warnings[0]
+        self.assertIn("memory_reservation", warning_message)
+        self.assertEqual(warning_run_count, 1)
 
     def test_plugin_in_place_runtime_edit_applies_to_first_attempt_only(self):
         # a plugin may edit a nested runtime value in place (here the env
@@ -2848,9 +2877,7 @@ class TestPerAttemptEvaluation(unittest.TestCase):
         self.assertIsNotNone(container)
         self.assertEqual(container.runtime_values_at_run[0]["env"].get("PLUGIN_MARKER"), "1")
         self.assertNotIn("PLUGIN_MARKER", container.runtime_values_at_run[1]["env"])
-        self.assertFalse(
-            any("do not carry into reevaluated attempts" in o for o in logs.output)
-        )
+        self.assertFalse(any("were not reapplied on retry" in o for o in logs.output))
 
     def test_command_and_outputs_observe_attempt_and_previous(self):
         # across three attempts the command is re-rendered with each attempt's
@@ -3018,6 +3045,44 @@ class TestPerAttemptEvaluation(unittest.TestCase):
         self.assertEqual(container.runtime_values_at_run[0]["memory_reservation"], 424242)
         self.assertNotIn("memory_reservation", container.runtime_values_at_run[1])
 
+    def test_plugin_replaced_entry_with_hostile_equality_detected(self):
+        # the edit detection compares non-scalar values by identity, never
+        # invoking their own equality: a plugin replacing an existing entry
+        # with an object whose __eq__ raises is detected as a rebinding,
+        # the run proceeds, and the retry warning names the entry
+        class HostileEq:
+            def __eq__(self, other):
+                raise AssertionError("a value's own equality must not be invoked")
+
+        def my_plugin(cfg, logger, task, run_id, run_dir, **recv):
+            recv = yield recv
+            recv["container"].runtime_values["first_attempt_only"] = HostileEq()
+            recv = yield recv
+            yield recv
+
+        self.AttemptRecordingContainer.fail_until = 1
+        with self.assertLogs(self._logger, level="WARNING") as logs:
+            outputs = self._run_task(
+                """version development
+                task hostile {
+                    command <<< echo hi >>>
+                    output { String out = "done" }
+                    requirements { max_retries: 1 }
+                }
+                """,
+                plugins=[my_plugin],
+            )
+        self.assertEqual(outputs, {"out": "done"})
+        self.assertEqual(self.AttemptRecordingContainer.run_count, 2)
+        container = self.AttemptRecordingContainer.last_instance
+        self.assertIsNotNone(container)
+        self.assertIsInstance(
+            container.runtime_values_at_run[0]["first_attempt_only"], HostileEq
+        )
+        warnings = [o for o in logs.output if "were not reapplied on retry" in o]
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("first_attempt_only", warnings[0])
+
     def test_plugin_added_large_entries_apply_to_first_attempt_only(self):
         # a shared (DAG-shaped) entry: 21 small lists whose expanded tree
         # has ~2**20 leaves, plus a wide list entry. The edit detection is
@@ -3090,7 +3155,11 @@ class TestPerAttemptEvaluation(unittest.TestCase):
             TokenContainer.run_count = 0
             TokenContainer.fail_until = 1
             TokenContainer.last_instance = None
-            outputs = self._run_with_container(TokenContainer, wdl, plugins=plugins)
+            if plugins:
+                with self.assertLogs(self._logger, level="WARNING") as logs:
+                    outputs = self._run_with_container(TokenContainer, wdl, plugins=plugins)
+            else:
+                outputs = self._run_with_container(TokenContainer, wdl, plugins=plugins)
             self.assertEqual(outputs, {"out": "done"})
             self.assertEqual(TokenContainer.run_count, 2)
             container = TokenContainer.last_instance
@@ -3105,6 +3174,13 @@ class TestPerAttemptEvaluation(unittest.TestCase):
                 self.assertNotIn(
                     "memory_reservation", container.runtime_values_at_run[1]
                 )
+                # the warning names the plugin's edit, but not the backend's
+                # untouched token (the same object before and after the
+                # plugin stage, so not an edit)
+                warnings = [o for o in logs.output if "were not reapplied on retry" in o]
+                self.assertEqual(len(warnings), 1)
+                self.assertIn("memory_reservation", warnings[0])
+                self.assertNotIn("backend_token", warnings[0])
 
     def test_plugin_and_backend_runtime_edits_do_not_leak_across_attempts(self):
         # each attempt's runtime_values are rebuilt from the re-evaluated
