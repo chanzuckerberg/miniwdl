@@ -1103,6 +1103,7 @@ def _delete_work(
             return
         container.delete_work(logger, delete_streams=not success)
 
+
 def _delete_downloads(run_dir: str) -> None:
     download_dir = os.path.join(run_dir, "download")
     if os.path.isdir(download_dir):
