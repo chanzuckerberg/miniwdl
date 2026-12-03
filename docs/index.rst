@@ -46,6 +46,7 @@ Then follow the :doc:`getting_started` tutorial. The documentation is organized 
    :hidden:
 
    Reference <runner_reference.md>
+   Configuration options <runner_config.rst>
    Optimization <runner_advanced.md>
    Container runtimes <runner_backends.md>
    Command line <runner_cli.rst>
