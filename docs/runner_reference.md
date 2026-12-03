@@ -162,7 +162,7 @@ You can also set `MINIWDL__FILE_IO__OUTPUT_HARDLINKS=true` in the environment. T
 
 ### Call cache
 
-Miniwdl can cache task & workflow outputs, reusing them for repeat calls with the same inputs, for example while debugging an intermediate task or sub-workflow, or resuming from a transient error. This functionality must be enabled in the configuration; the relevant options are listed in the [`default.cfg`](https://github.com/chanzuckerberg/miniwdl/blob/main/WDL/runtime/config_templates/default.cfg) template, `[call_cache]` section. A minimal configuration might include:
+Miniwdl can cache task & workflow outputs, reusing them for repeat calls with the same inputs, for example while debugging an intermediate task or sub-workflow, or resuming from a transient error. This functionality must be enabled in the configuration; the relevant options are listed in the [configuration options reference](runner_config.rst) template, `[call_cache]` section. A minimal configuration might include:
 
 ```ini
 [call_cache]
@@ -184,7 +184,7 @@ Details:
 
 By default, downloaded URI inputs are used only for the current run, stored under the run directory. Miniwdl can also store downloads in a central directory, where subsequent runs (even of different tasks and workflows) can reference them by URI without downloading them again. This permits efficient use of WDL input templates referring to public databases by URI (e.g. reference genomes, sequence databases, interval lists), without having to rewrite them with local, non-portable paths.
 
-The download cache must be enabled in the configuration; the relevant options are listed in the [`default.cfg`](https://github.com/chanzuckerberg/miniwdl/blob/main/WDL/runtime/config_templates/default.cfg) template, `[download_cache]` section. A minimal configuration might include:
+The download cache must be enabled in the configuration; the relevant options are listed in the [configuration options reference](runner_config.rst) template, `[download_cache]` section. A minimal configuration might include:
 
 ```ini
 [download_cache]
@@ -204,7 +204,7 @@ Details:
 
 ### Advanced options
 
-Review [`default.cfg`](https://github.com/chanzuckerberg/miniwdl/blob/main/WDL/runtime/config_templates/default.cfg) for numerous advanced configuration options, which can be set as described above.
+Review [configuration options reference](runner_config.rst) for numerous advanced configuration options, which can be set as described above.
 
 ## Using NVIDIA GPU
 
