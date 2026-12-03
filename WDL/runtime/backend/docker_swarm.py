@@ -288,13 +288,18 @@ class SwarmContainer(TaskContainer):
                     if "running" in self._observed_states:
                         poll_stderr()
 
-                logger.debug(
-                    _(
-                        "docker service logs",
-                        stdout=[msg.decode().rstrip() for msg in svc.logs(stdout=True)],
-                        stderr=[msg.decode().rstrip() for msg in svc.logs(stderr=True)],
-                    )
-                )
+                if not self.success_exit_code(exit_code) or logger.isEnabledFor(logging.DEBUG):
+                    log_service = logger.debug if self.success_exit_code(exit_code) else logger.warning
+                    try:
+                        log_service(
+                            _(
+                                "docker service logs",
+                                stdout=[msg.decode(errors="replace").rstrip() for msg in svc.logs(stdout=True)],
+                                stderr=[msg.decode(errors="replace").rstrip() for msg in svc.logs(stderr=True)],
+                            )
+                        )
+                    except docker.errors.DockerException as exn:
+                        logger.debug(_("unable to fetch docker service logs", error=str(exn)))
 
             # retrieve and check container exit status
             assert isinstance(exit_code, int)
