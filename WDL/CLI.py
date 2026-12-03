@@ -1536,12 +1536,16 @@ def run_self_test(**kwargs):
                         find "~{reference_data}" -type f > reference_files
                         mkdir archive_source archive_extracted
                         printf '%s\n' "miniwdl tar test" > archive_source/example.txt
-                        chmod 640 archive_source/example.txt
+                        chmod 664 archive_source/example.txt
+                        extract_flags=-xf
                         if [ "$(id -u)" -eq 0 ]; then
                             chown 12345:12345 archive_source/example.txt
+                        else
+                            # A non-root tar uses the umask unless told to preserve modes.
+                            extract_flags=-xpf
                         fi
                         tar -cf example.tar -C archive_source example.txt
-                        tar -xf example.tar -C archive_extracted
+                        tar "$extract_flags" example.tar -C archive_extracted
                         cmp archive_source/example.txt archive_extracted/example.txt
                         test "$(stat -c '%a:%u:%g' archive_extracted/example.txt)" = \
                              "$(stat -c '%a:%u:%g' archive_source/example.txt)"
