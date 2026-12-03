@@ -2,13 +2,16 @@
 
 from typing import Iterable, Dict
 
-class BuildError(Exception):
+class DockerException(Exception):
+    pass
+
+class BuildError(DockerException):
     msg : str
     build_log : Iterable[Dict[str,str]]
 
-class ImageNotFound(Exception):
+class ImageNotFound(DockerException):
     pass
 
-class APIError(Exception):
+class APIError(DockerException):
     def is_server_error(self) -> bool:
         ...
