@@ -112,8 +112,19 @@ def main(args=None):
     sys.exit(0)
 
 
+class _MiniwdlParser(ArgumentParser):
+    run_parser = None
+
+    def parse_args(self, args=None, namespace=None):
+        argv = list(sys.argv[1:] if args is None else args)
+        if self.run_parser is not None and argv[:1] == ["run"]:
+            # Intermixed parsing is supported on the run parser, not on the root with subparsers.
+            return self.run_parser.parse_intermixed_args(argv[1:], namespace)
+        return super().parse_args(argv, namespace)
+
+
 def create_arg_parser():
-    parser = ArgumentParser("miniwdl")
+    parser = _MiniwdlParser("miniwdl")
     parser.add_argument(
         "--version",
         nargs=0,
@@ -125,7 +136,10 @@ def create_arg_parser():
     subparsers.dest = "command"
     fill_common(fill_check_subparser(subparsers))
     fill_configure_subparser(subparsers)
-    fill_common(fill_run_subparser(subparsers))
+    run_parser = fill_run_subparser(subparsers)
+    fill_common(run_parser)
+    run_parser.set_defaults(command="run")
+    parser.run_parser = run_parser
     fill_common(fill_run_self_test_subparser(subparsers))
     fill_common(fill_input_template_subparser(subparsers))
     fill_common(fill_zip_subparser(subparsers))
