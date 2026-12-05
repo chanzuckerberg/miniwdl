@@ -19,8 +19,9 @@ import zipfile
 from collections.abc import Iterator
 from typing import Any, NamedTuple
 
-from . import Error, Tree
-from ._util import path_really_within
+from . import Error, Expr, Lint, Tree, Type, Value
+from ._util import StructuredLogMessage as _
+from ._util import WDLVersion, path_really_within, wdl_version_geq
 
 
 def build(
@@ -46,6 +47,10 @@ def build(
     :param archive_format: ``"zip"`` or ``"tar"``
     :param additional_files: other files, directories, or glob patterns to include, stored at the
                              same location relative to the WDL source files
+
+    Plain literal source-relative File/Directory references in WDL 1.2+ declarations and
+    call inputs are scanned, and each one the archive doesn't cover draws a warning; the
+    archive is produced regardless.
     """
 
     with contextlib.ExitStack() as cleanup:
@@ -66,6 +71,9 @@ def build(
         logger.debug("manifest = " + json.dumps(manifest))
         if additional_files:
             add_additional_files(dir_to_zip, additional_files, zip_paths, wdls, logger)
+
+        # warn about source-relative references the archive doesn't cover
+        _check_source_relative_refs(dir_to_zip, zip_paths, wdls, logger)
 
         # zip the temp directory (into another temp directory)
         spool_dir = cleanup.enter_context(tempfile.TemporaryDirectory(prefix="miniwdl_zip_"))
@@ -353,6 +361,235 @@ def _additional_dest(path: str, source_dirs: list[tuple[str, str]]) -> str:
         if path_really_within(path, source_dir):
             return os.path.normpath(os.path.join(archive_dir, relpath))
     raise Error.InputError("Additional path must reside within a WDL source directory: " + path)
+
+
+class _SourceRelativeRef(NamedTuple):
+    """
+    A WDL 1.2 source-relative File/Directory reference in a declaration or call input
+    """
+
+    description: str  # location of the reference, for warnings
+    source_dir: str  # directory of the WDL document containing the reference
+    literal: str  # the literal path
+    kind: Lint._SourceRelativePathKind  # classification of the literal
+    directory: bool
+    optional: bool
+
+    @property
+    def target(self) -> str:
+        # the path as written, normalized but with symlinks preserved, as the runner resolves it
+        return os.path.abspath(os.path.join(self.source_dir, self.literal))
+
+
+def _scan_source_relative_refs(wdls: dict[str, Tree.Document]) -> list[_SourceRelativeRef]:
+    # Find File/Directory values in WDL 1.2+ declarations and call inputs, classifying literal
+    # paths relative to the directory of the document containing them. (Call inputs resolve
+    # against the caller's directory.) Paths passed to stdlib functions aren't scanned.
+    refs: list[_SourceRelativeRef] = []
+    for doc in wdls.values():
+        if not wdl_version_geq(doc.effective_wdl_version, WDLVersion.V1_2):
+            continue
+        doc_name = os.path.basename(doc.pos.abspath)
+        for task in doc.tasks:
+            for decl in (task.inputs or []) + task.postinputs:
+                desc = f"task '{task.name}' declaration '{decl.name}' in {doc_name}"
+                _scan_expr(decl.type, decl.expr, doc.source_dir, desc, refs)
+        if not doc.workflow:
+            continue
+        for decl in doc.workflow.inputs or []:
+            desc = f"workflow '{doc.workflow.name}' input '{decl.name}' in {doc_name}"
+            _scan_expr(decl.type, decl.expr, doc.source_dir, desc, refs)
+        for node in _workflow_nodes(doc.workflow.body):
+            if isinstance(node, Tree.Decl):
+                desc = f"declaration '{node.name}' in {doc_name}"
+                _scan_expr(node.type, node.expr, doc.source_dir, desc, refs)
+            elif isinstance(node, Tree.Call) and node.callee:
+                for name, expr in node.inputs.items():
+                    # available_inputs includes pre-1.0 tasks' implicit inputs
+                    callee_input = node.callee.available_inputs.get(name)
+                    if callee_input:
+                        desc = f"call input '{node.name}.{name}' in {doc_name}"
+                        _scan_expr(callee_input.type, expr, doc.source_dir, desc, refs)
+    return refs
+
+
+def _workflow_nodes(body: list[Tree.WorkflowNode]) -> Iterator[Tree.WorkflowNode]:
+    for node in body:
+        yield node
+        if isinstance(node, Tree.WorkflowSection):
+            yield from _workflow_nodes(node.body)
+
+
+def _scan_expr(
+    to_type: Type.Base,
+    expr: Expr.Base | None,
+    source_dir: str,
+    description: str,
+    refs: list[_SourceRelativeRef],
+) -> None:
+    if expr is None:
+        return
+    # Only plain string literals at File/Directory positions are reported. Which file a
+    # non-literal expression names isn't knowable statically, so such paths draw no
+    # warning; they're covered, if at all, by --additional or --add-all-relative-files.
+    for leaf_type, leaf in Lint._file_coercion_leaves(to_type, expr):
+        literal = leaf.literal
+        if not isinstance(literal, Value.String):
+            continue
+        value = literal.value
+        if "://" in value:
+            continue  # downloadable URI
+        directory = isinstance(leaf_type, Type.Directory)
+        kind = Lint._source_relative_path_kind(source_dir, value, directory)
+        if kind != Lint._SourceRelativePathKind.ABSOLUTE:
+            refs.append(
+                _SourceRelativeRef(
+                    description, source_dir, value, kind, directory, leaf_type.optional
+                )
+            )
+
+
+def _source_relative_dest(ref: _SourceRelativeRef, archive_dirs: dict[str, str]) -> str | None:
+    # where the runner will look for the reference after unpacking: the literal joined onto
+    # the archive directory of the document containing it (preserving symlinks, like the runner)
+    archive_dir = archive_dirs.get(ref.source_dir.rstrip("/"))
+    if archive_dir is None:
+        return None
+    return os.path.normpath(os.path.join(archive_dir, ref.literal))
+
+
+def _expand_ref(ref: _SourceRelativeRef, dest: str) -> list[tuple[str, str]]:
+    # (source, archive path) pairs for a reference's target, including a directory's whole
+    # tree; raises InputError if anything in it resolves outside the source directory
+    if not path_really_within(ref.target, ref.source_dir):
+        raise Error.InputError(
+            "Source-relative path resolves outside the WDL source directory: " + ref.target
+        )
+    if not os.path.isdir(ref.target):
+        return [(ref.target, dest)]
+    return list(_walk_tree(ref.target, dest, ref.source_dir))
+
+
+def _walk_tree(
+    root: str,
+    dest: str,
+    within: str,
+    logger: logging.Logger | None = None,
+) -> Iterator[tuple[str, str]]:
+    """
+    Yield (path, archive path) for directory ``root`` and everything beneath it, following
+    symlinks. A directory symlink back to one of its own ancestors is yielded but not
+    descended into. An entry resolving outside ``within``, or a directory that can't be
+    listed, raises :class:`WDL.Error.InputError`; or if ``logger`` is given, it's skipped
+    with a warning.
+    """
+
+    def problem(message: str, path: str) -> None:
+        if logger is None:
+            raise Error.InputError(f"{message}: {path}")
+        logger.warning(_("Skipping path for the source archive: " + message, path=path))
+
+    def on_error(exn: OSError) -> None:
+        problem(f"cannot list directory ({exn.strerror})", str(exn.filename))
+
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=True, onerror=on_error):
+        archive_dirpath = os.path.normpath(os.path.join(dest, os.path.relpath(dirpath, root)))
+        yield dirpath, archive_dirpath
+        if _is_symlink_cycle(dirpath, root):
+            dirnames[:] = []
+            continue
+        keep = []
+        for name in sorted(dirnames) + sorted(filenames):
+            path = os.path.join(dirpath, name)
+            if not path_really_within(path, within):
+                problem("resolves outside the source directory", path)
+            elif name in dirnames:
+                keep.append(name)
+            else:
+                yield path, os.path.join(archive_dirpath, name)
+        dirnames[:] = keep
+
+
+def _is_symlink_cycle(dirpath: str, root: str) -> bool:
+    real = os.path.realpath(dirpath)
+    while dirpath != root and dirpath != os.path.dirname(dirpath):
+        dirpath = os.path.dirname(dirpath)
+        if os.path.realpath(dirpath) == real:
+            return True
+    return False
+
+
+def _check_source_relative_refs(
+    zip_dir: str,
+    zip_paths: dict[str, str],
+    wdls: dict[str, Tree.Document],
+    logger: logging.Logger,
+) -> None:
+    """
+    Warn about each literal source-relative File/Directory reference in the WDL 1.2+
+    sources that the archive doesn't cover. Problems are warnings: this never fails
+    the archive.
+    """
+    refs = _scan_source_relative_refs(wdls)
+    if not refs:
+        return
+    try:
+        archive_dirs = dict(_additional_source_dirs(zip_paths, wdls))
+    except Error.InputError as exn:
+        logger.warning(
+            _(
+                "Cannot determine how WDL source directories map into the archive;"
+                " source-relative coverage may be misreported",
+                reason=str(exn),
+            )
+        )
+        archive_dirs = {}
+    _warn_uncovered_refs(refs, zip_dir, archive_dirs, logger)
+
+
+def _warn_uncovered_refs(
+    refs: list[_SourceRelativeRef],
+    zip_dir: str,
+    archive_dirs: dict[str, str],
+    logger: logging.Logger,
+) -> None:
+    # warn about each reference the archive doesn't cover (warn, never fail)
+    kind = Lint._SourceRelativePathKind
+    for ref in refs:
+        fields: dict[str, Any] = {"reference": ref.description}
+        if ref.kind == kind.OK:
+            dest = _source_relative_dest(ref, archive_dirs)
+            if dest is not None and _staged_covers(ref, dest, zip_dir):
+                continue
+            message = (
+                "Source-relative path is not included in the archive; add it with --additional"
+            )
+            fields.update(path=ref.literal, dest=dest)
+        elif ref.kind == kind.MISSING and ref.optional:
+            continue
+        else:
+            message = {
+                kind.MISSING: "Source-relative path does not exist",
+                kind.ESCAPES: "Source-relative path resolves outside the WDL source directory",
+                kind.WRONG_KIND: "Source-relative path is not a "
+                + ("directory" if ref.directory else "file"),
+                kind.UNAVAILABLE: "Source-relative path is in a WDL document loaded from a URI,"
+                " so it cannot be packaged",
+            }[ref.kind]
+            fields.update(path=ref.literal)
+            if ref.kind != kind.UNAVAILABLE:
+                fields.update(target=ref.target)
+        logger.warning(_(message, **fields))
+
+
+def _staged_covers(ref: _SourceRelativeRef, dest: str, zip_dir: str) -> bool:
+    # whether the staging directory has the reference's target at dest -- for a directory,
+    # everything in its tree (directory coverage isn't implied by one staged file)
+    try:
+        expected = _expand_ref(ref, dest)
+    except (Error.InputError, OSError):
+        return False
+    return all(os.path.lexists(os.path.join(zip_dir, archive_path)) for _, archive_path in expected)
 
 
 def create_reproducible_archive(zip_dir: str, output_path: str, format: str):
