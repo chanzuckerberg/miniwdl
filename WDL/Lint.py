@@ -964,6 +964,21 @@ class ForwardReference(Linter):
 
 
 @a_linter
+class UnknownParameterMeta(Linter):
+    # Task parameter metadata keys must refer to an input or output in WDL 1.0+.
+    def task(self, obj: Tree.Task) -> Any:
+        if not obj.parameter_meta or not wdl_version_geq(
+            obj.effective_wdl_version, WDLVersion.V1_0
+        ):
+            return
+        inputs = obj.inputs if obj.inputs is not None else obj.postinputs
+        parameter_names = {decl.name for decl in inputs + obj.outputs}
+        for name in obj.parameter_meta:
+            if name not in parameter_names:
+                self.add(obj, f"parameter_meta key {name!r} does not match a task input or output")
+
+
+@a_linter
 class UnusedDeclaration(Linter):
     # Nothing references a (non-input) Decl
     def decl(self, obj: Tree.Decl) -> Any:
