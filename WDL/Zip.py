@@ -850,6 +850,7 @@ def create_reproducible_archive(zip_dir: str, output_path: str, format: str):
         for path in pathlib.Path(zip_dir).glob("**/*")  # Finds all files recursively
         if path.is_file()
         or path.is_symlink()  # Symlinks will be included in the zip as normal files
+        or path.is_dir()  # directory entries, so empty directories survive archiving
     ]
     # Sort paths by destination
     src_dest_list.sort(key=lambda x: x[1])
@@ -866,6 +867,12 @@ def _write_no_mtime_zip(zip_archive: str, src_dest_list: list[tuple[pathlib.Path
     with zipfile.ZipFile(zip_archive, "w") as archive:
         for src, dest in src_dest_list:
             # This always sets the mod time at 1980-1-1
+            if src.is_dir() and not src.is_symlink():
+                # directory entry: trailing slash + directory attributes, no content
+                dest_info = zipfile.ZipInfo(str(dest) + "/")
+                dest_info.external_attr = (0o40755 << 16) | 0x10
+                archive.writestr(dest_info, b"")
+                continue
             dest_info = zipfile.ZipInfo(str(dest))
             with (
                 archive.open(dest_info, "w") as archive_file,
@@ -882,6 +889,12 @@ def _write_no_mtime_tar(tar_archive: str, src_dest_list: list[tuple[pathlib.Path
     with tarfile.TarFile(tar_archive, "w") as archive:
         for src, dest in src_dest_list:
             dest_info = tarfile.TarInfo(str(dest))  # Mtime by default at 0
+            if src.is_dir() and not src.is_symlink():
+                dest_info.type = tarfile.DIRTYPE
+                dest_info.mode = 0o755  # TarInfo's default 0644 lacks directory search permission
+                dest_info.size = 0
+                archive.addfile(dest_info)
+                continue
             dest_info.size = os.stat(src).st_size
             with open(src, "rb") as in_file:
                 archive.addfile(dest_info, in_file)

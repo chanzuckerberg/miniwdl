@@ -5,6 +5,7 @@ import os
 import pathlib
 import shutil
 import subprocess
+import tarfile
 import tempfile
 import unittest
 import unittest.mock
@@ -623,6 +624,69 @@ class TestZipAddAllRelativeFiles(unittest.TestCase):
                 names = zf.namelist()
             self.assertIn("data/literal.txt", names)
             self.assertIn("data/dynamic_A.txt", names)
+
+
+class TestZipRiders(unittest.TestCase):
+    def test_empty_directory_preserved(self):
+        # empty directories survive archiving (as directory entries, in both zip
+        # and tar) instead of vanishing
+        with contextlib.ExitStack() as cleanup:
+            testdir = cleanup.enter_context(tempfile.TemporaryDirectory(prefix="miniwdl_zip_test_"))
+            src = os.path.join(testdir, "src")
+            os.makedirs(os.path.join(src, "data", "emptydir"))
+            os.makedirs(os.path.join(src, "data", "tree", "hollow"))
+            os.makedirs(os.path.join(src, "data", "tree", "full"))
+            pathlib.Path(os.path.join(src, "data", "tree", "full", "x.txt")).write_text("x\n")
+            pathlib.Path(os.path.join(src, "main.wdl")).write_text("version 1.2\nworkflow w {}\n")
+            doc = WDL.load(os.path.join(src, "main.wdl"))
+            logger = logging.getLogger("miniwdl_zip_test")
+
+            zip_fn = os.path.join(testdir, "source.zip")
+            WDL.Zip.build(doc, zip_fn, logger, add_all_relative_files=True)
+            source_dir, _main_wdl, _inputs_file = cleanup.enter_context(WDL.Zip.unpack(zip_fn))
+            self.assertTrue(os.path.isdir(os.path.join(source_dir, "data", "emptydir")))
+            self.assertTrue(os.path.isdir(os.path.join(source_dir, "data", "tree", "hollow")))
+            self.assertTrue(
+                os.path.isfile(os.path.join(source_dir, "data", "tree", "full", "x.txt"))
+            )
+
+            tar_fn = os.path.join(testdir, "source.tar")
+            WDL.Zip.build(doc, tar_fn, logger, archive_format="tar", add_all_relative_files=True)
+            with tarfile.open(tar_fn) as tar:
+                members = {member.name: member for member in tar.getmembers()}
+            self.assertTrue(members["data/emptydir"].isdir())
+            self.assertTrue(members["data/tree/hollow"].isdir())
+            self.assertTrue(members["data/tree/full/x.txt"].isfile())
+            # directory entries need a searchable mode (TarInfo's default 0644 is not)
+            self.assertEqual(members["data/emptydir"].mode, 0o755)
+
+    def test_unpack_source_zip_fail_fast(self):
+        # `miniwdl run` on an already-unpacked source archive directory outside
+        # file_io.root fails fast with an actionable message
+        with contextlib.ExitStack() as cleanup:
+            testdir = cleanup.enter_context(tempfile.TemporaryDirectory(prefix="miniwdl_zip_test_"))
+            src = os.path.join(testdir, "src")
+            os.makedirs(src)
+            pathlib.Path(os.path.join(src, "main.wdl")).write_text("version 1.2\nworkflow w {}\n")
+            doc = WDL.load(os.path.join(src, "main.wdl"))
+            zip_fn = os.path.join(testdir, "source.zip")
+            logger = logging.getLogger("miniwdl_zip_test")
+            WDL.Zip.build(doc, zip_fn, logger)
+            root = cleanup.enter_context(tempfile.TemporaryDirectory(prefix="miniwdl_zip_root_"))
+
+            # an already-unpacked directory under file_io.root is used in place
+            unpacked = cleanup.enter_context(WDL.Zip.unpack(zip_fn, tempdir_parent=root))
+            self.assertEqual(
+                WDL.CLI.unpack_source_zip(logger, cleanup, unpacked.dir, root),
+                (unpacked.main_wdl, None),
+            )
+
+            # but one outside file_io.root fails fast
+            outside = cleanup.enter_context(WDL.Zip.unpack(zip_fn))
+            with self.assertRaisesRegex(WDL.Error.InputError, "outside file_io.root") as exn:
+                WDL.CLI.unpack_source_zip(logger, cleanup, outside.dir, root)
+            self.assertIn(outside.dir, str(exn.exception))
+            self.assertIn(root, str(exn.exception))
 
 
 if __name__ == "__main__":
