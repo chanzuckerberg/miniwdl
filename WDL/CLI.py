@@ -2179,6 +2179,15 @@ def fill_zip_subparser(subparsers):
         action="append",
         dest="additional_files",
     )
+    zip_parser.add_argument(
+        "--add-all-relative-files",
+        "--add-all",
+        action="store_true",
+        dest="add_all_relative_files",
+        help="include every file under each WDL source directory, as enumerated by git "
+        "in a work tree (tracked files, plus untracked files not excluded by git's "
+        "ignore rules); outside a git work tree, include all files",
+    )
     return zip_parser
 
 
@@ -2191,6 +2200,7 @@ def zip_wdl(
     path=None,
     no_outside_imports=False,
     additional_files=None,
+    add_all_relative_files=False,
     debug=False,
     **kwargs,
 ):
@@ -2242,6 +2252,7 @@ def zip_wdl(
             inputs=input_dict,
             archive_format=fmt,
             additional_files=additional_files,
+            add_all_relative_files=add_all_relative_files,
         )
 
 
