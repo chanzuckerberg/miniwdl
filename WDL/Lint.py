@@ -34,6 +34,7 @@ import random
 import shutil
 import subprocess
 import tempfile
+import warnings
 from enum import IntEnum
 from typing import Any, ClassVar
 
@@ -230,6 +231,32 @@ def _parent_executable(obj: Error.SourceNode) -> Tree.Task | Tree.Workflow | Non
         setattr(obj, "parent_executable", ans)
         return ans
     return None
+
+
+@a_linter
+class InvalidStringEscape(Linter):
+    """Warn about unknown escapes accepted by the legacy string decoder."""
+
+    def expr(self, obj: Expr.Base) -> None:
+        if not isinstance(obj, Expr.String) or isinstance(obj, Expr.TaskCommand):
+            return
+        for part in obj.parts[1:-1]:
+            if not isinstance(part, str) or "\\" not in part:
+                continue
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always", DeprecationWarning)
+                warnings.simplefilter("always", SyntaxWarning)
+                try:
+                    Expr.String._decode_escapes(obj.pos, part)
+                except Error._BadCharacterEncoding:
+                    continue
+            if any("invalid escape sequence" in str(warning.message) for warning in caught):
+                self.add(
+                    obj,
+                    "Unknown escape sequence in WDL string literal; escape the backslash to keep it.",
+                    pos=obj.pos,
+                )
+                return
 
 
 @a_linter
