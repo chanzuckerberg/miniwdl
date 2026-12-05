@@ -34,7 +34,6 @@ import random
 import shutil
 import subprocess
 import tempfile
-import warnings
 from enum import IntEnum
 from typing import Any, ClassVar
 
@@ -235,28 +234,38 @@ def _parent_executable(obj: Error.SourceNode) -> Tree.Task | Tree.Workflow | Non
 
 @a_linter
 class InvalidStringEscape(Linter):
-    """Warn about unknown escapes accepted by the legacy string decoder."""
+    """Warn about unsupported escapes in quoted WDL string literals."""
+
+    # WDL 1.0 allows more single-letter and shorter octal escapes than 1.1.
+    _legacy_escape = regex.compile(
+        r"""\\(?:[\\'"nrbtfav?]|[0-7]{1,3}|x[0-9a-fA-F]+|u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8})"""
+        r"|(?P<invalid>\\[\s\S]?)"
+    )
+    _modern_escape = regex.compile(
+        r"""\\(?:[\\'"nt]|[~$](?=\{)|[0-7]{3}|x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8})"""
+        r"|(?P<invalid>\\[\s\S]?)"
+    )
 
     def expr(self, obj: Expr.Base) -> None:
-        if not isinstance(obj, Expr.String) or isinstance(obj, Expr.TaskCommand):
+        if (
+            not isinstance(obj, Expr.String)
+            or isinstance(obj, Expr.TaskCommand)
+            or obj.parts[0] not in ("'", '"')
+        ):
             return
+
+        modern = wdl_version_geq(_find_doc(obj).effective_wdl_version, WDLVersion.V1_1)
+        pattern = self._modern_escape if modern else self._legacy_escape
         for part in obj.parts[1:-1]:
-            if not isinstance(part, str) or "\\" not in part:
-                continue
-            with warnings.catch_warnings(record=True) as caught:
-                warnings.simplefilter("always", DeprecationWarning)
-                warnings.simplefilter("always", SyntaxWarning)
-                try:
-                    Expr.String._decode_escapes(obj.pos, part)
-                except Error._BadCharacterEncoding:
-                    continue
-            if any("invalid escape sequence" in str(warning.message) for warning in caught):
-                self.add(
-                    obj,
-                    "Unknown escape sequence in WDL string literal; escape the backslash to keep it.",
-                    pos=obj.pos,
-                )
-                return
+            if isinstance(part, str):
+                match = next((item for item in pattern.finditer(part) if item.group("invalid")), None)
+                if match is not None:
+                    self.add(
+                        obj,
+                        f"Unsupported escape sequence {match.group('invalid')!r} in WDL string literal",
+                        pos=obj.pos,
+                    )
+                    return
 
 
 @a_linter
