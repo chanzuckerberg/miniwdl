@@ -13,14 +13,16 @@ import logging
 import os
 import pathlib
 import shutil
+import subprocess
 import tarfile
 import tempfile
 import zipfile
 from collections.abc import Iterator
 from typing import Any, NamedTuple
 
-from . import Error, Tree
-from ._util import path_really_within
+from . import Error, Expr, Lint, Tree, Type, Value
+from ._util import StructuredLogMessage as _
+from ._util import WDLVersion, path_really_within, wdl_version_geq
 
 
 def build(
@@ -31,6 +33,7 @@ def build(
     meta: dict[str, Any] | None = None,
     archive_format: str = "zip",
     additional_files: list[str] | None = None,
+    add_all_relative_files: bool = False,
 ):
     """
     Generate zip archive of the WDL document, all its imports, optional default inputs, and a
@@ -46,6 +49,15 @@ def build(
     :param archive_format: ``"zip"`` or ``"tar"``
     :param additional_files: other files, directories, or glob patterns to include, stored at the
                              same location relative to the WDL source files
+    :param add_all_relative_files: also include every other file under each WDL source
+                    directory, as enumerated by git in a work tree (tracked files plus
+                    untracked files not excluded by git's ignore rules), or all files
+                    outside one; the swept files are listed in the manifest's
+                    ``addAllRelativeFileURLs``
+
+    Plain literal source-relative File/Directory references in WDL 1.2+ declarations and
+    call inputs are scanned, and each one the archive doesn't cover draws a warning; the
+    archive is produced regardless.
     """
 
     with contextlib.ExitStack() as cleanup:
@@ -64,8 +76,24 @@ def build(
         with open(os.path.join(dir_to_zip, "MANIFEST.json"), "w") as manifest_file:
             json.dump(manifest, manifest_file, indent=2)
         logger.debug("manifest = " + json.dumps(manifest))
+        added: dict[str, str] = {}
         if additional_files:
-            add_additional_files(dir_to_zip, additional_files, zip_paths, wdls, logger)
+            added = add_additional_files(dir_to_zip, additional_files, zip_paths, wdls, logger)
+
+        # sweep in every other file under the WDL source directories, if asked; the
+        # swept files are recorded in the manifest written above
+        swept_files: list[str] = []
+        if add_all_relative_files:
+            swept_files = _add_all_relative_files(
+                dir_to_zip, zip_paths, wdls, added, archive, logger
+            )
+            if swept_files:
+                manifest["addAllRelativeFileURLs"] = sorted(swept_files)
+                with open(os.path.join(dir_to_zip, "MANIFEST.json"), "w") as manifest_file:
+                    json.dump(manifest, manifest_file, indent=2)
+
+        # warn about source-relative references the archive doesn't cover
+        _check_source_relative_refs(dir_to_zip, zip_paths, wdls, logger)
 
         # zip the temp directory (into another temp directory)
         spool_dir = cleanup.enter_context(tempfile.TemporaryDirectory(prefix="miniwdl_zip_"))
@@ -198,10 +226,11 @@ def add_additional_files(
     zip_paths: dict[str, str],
     wdls: dict[str, Tree.Document],
     logger: logging.Logger,
-) -> None:
+) -> dict[str, str]:
     """
     Add files/directories to an archive staging directory, preserving paths relative to WDL source
-    directories represented in ``zip_paths``.
+    directories represented in ``zip_paths``. Returns a map of each staged archive path to the
+    realpath of the source file it was staged from.
 
     Examples:
 
@@ -241,6 +270,7 @@ def add_additional_files(
                 shutil.copyfile(src, dest_path)
                 copied[dest] = os.path.realpath(src)
                 logger.info(f"{dest} <= {src}")
+    return copied
 
 
 def _additional_source_dirs(
@@ -355,6 +385,463 @@ def _additional_dest(path: str, source_dirs: list[tuple[str, str]]) -> str:
     raise Error.InputError("Additional path must reside within a WDL source directory: " + path)
 
 
+class _SourceRelativeRef(NamedTuple):
+    """
+    A WDL 1.2 source-relative File/Directory reference in a declaration or call input
+    """
+
+    description: str  # location of the reference, for warnings
+    source_dir: str  # directory of the WDL document containing the reference
+    literal: str  # the literal path
+    kind: Lint._SourceRelativePathKind  # classification of the literal
+    directory: bool
+    optional: bool
+
+    @property
+    def target(self) -> str:
+        # the path as written, normalized but with symlinks preserved, as the runner resolves it
+        return os.path.abspath(os.path.join(self.source_dir, self.literal))
+
+
+def _scan_source_relative_refs(wdls: dict[str, Tree.Document]) -> list[_SourceRelativeRef]:
+    # Find File/Directory values in WDL 1.2+ declarations and call inputs, classifying literal
+    # paths relative to the directory of the document containing them. (Call inputs resolve
+    # against the caller's directory.) Paths passed to stdlib functions aren't scanned.
+    refs: list[_SourceRelativeRef] = []
+    for doc in wdls.values():
+        if not wdl_version_geq(doc.effective_wdl_version, WDLVersion.V1_2):
+            continue
+        doc_name = os.path.basename(doc.pos.abspath)
+        for task in doc.tasks:
+            for decl in (task.inputs or []) + task.postinputs:
+                desc = f"task '{task.name}' declaration '{decl.name}' in {doc_name}"
+                _scan_expr(decl.type, decl.expr, doc.source_dir, desc, refs)
+        if not doc.workflow:
+            continue
+        for decl in doc.workflow.inputs or []:
+            desc = f"workflow '{doc.workflow.name}' input '{decl.name}' in {doc_name}"
+            _scan_expr(decl.type, decl.expr, doc.source_dir, desc, refs)
+        for node in _workflow_nodes(doc.workflow.body):
+            if isinstance(node, Tree.Decl):
+                desc = f"declaration '{node.name}' in {doc_name}"
+                _scan_expr(node.type, node.expr, doc.source_dir, desc, refs)
+            elif isinstance(node, Tree.Call) and node.callee:
+                for name, expr in node.inputs.items():
+                    # available_inputs includes pre-1.0 tasks' implicit inputs
+                    callee_input = node.callee.available_inputs.get(name)
+                    if callee_input:
+                        desc = f"call input '{node.name}.{name}' in {doc_name}"
+                        _scan_expr(callee_input.type, expr, doc.source_dir, desc, refs)
+    return refs
+
+
+def _workflow_nodes(body: list[Tree.WorkflowNode]) -> Iterator[Tree.WorkflowNode]:
+    for node in body:
+        yield node
+        if isinstance(node, Tree.WorkflowSection):
+            yield from _workflow_nodes(node.body)
+
+
+def _scan_expr(
+    to_type: Type.Base,
+    expr: Expr.Base | None,
+    source_dir: str,
+    description: str,
+    refs: list[_SourceRelativeRef],
+) -> None:
+    if expr is None:
+        return
+    # Only plain string literals at File/Directory positions are reported. Which file a
+    # non-literal expression names isn't knowable statically, so such paths draw no
+    # warning; they're covered, if at all, by --additional or --add-all-relative-files.
+    for leaf_type, leaf in Lint._file_coercion_leaves(to_type, expr):
+        literal = leaf.literal
+        if not isinstance(literal, Value.String):
+            continue
+        value = literal.value
+        if "://" in value:
+            continue  # downloadable URI
+        directory = isinstance(leaf_type, Type.Directory)
+        kind = Lint._source_relative_path_kind(source_dir, value, directory)
+        if kind != Lint._SourceRelativePathKind.ABSOLUTE:
+            refs.append(
+                _SourceRelativeRef(
+                    description, source_dir, value, kind, directory, leaf_type.optional
+                )
+            )
+
+
+def _source_relative_dest(ref: _SourceRelativeRef, archive_dirs: dict[str, str]) -> str | None:
+    # where the runner will look for the reference after unpacking: the literal joined onto
+    # the archive directory of the document containing it (preserving symlinks, like the runner)
+    archive_dir = archive_dirs.get(ref.source_dir.rstrip("/"))
+    if archive_dir is None:
+        return None
+    return os.path.normpath(os.path.join(archive_dir, ref.literal))
+
+
+def _expand_ref(ref: _SourceRelativeRef, dest: str) -> list[tuple[str, str]]:
+    # (source, archive path) pairs for a reference's target, including a directory's whole
+    # tree; raises InputError if anything in it resolves outside the source directory
+    if not path_really_within(ref.target, ref.source_dir):
+        raise Error.InputError(
+            "Source-relative path resolves outside the WDL source directory: " + ref.target
+        )
+    if not os.path.isdir(ref.target):
+        return [(ref.target, dest)]
+    return list(_walk_tree(ref.target, dest, ref.source_dir))
+
+
+def _walk_tree(
+    root: str,
+    dest: str,
+    within: str,
+    logger: logging.Logger | None = None,
+    skip_git: bool = False,
+) -> Iterator[tuple[str, str]]:
+    """
+    Yield (path, archive path) for directory ``root`` and everything beneath it, following
+    symlinks. A directory symlink back to one of its own ancestors is yielded but not
+    descended into. An entry resolving outside ``within``, or a directory that can't be
+    listed, raises :class:`WDL.Error.InputError`; or if ``logger`` is given, it's skipped
+    with a warning. Entries named ``.git`` are skipped if ``skip_git``.
+    """
+
+    def problem(message: str, path: str) -> None:
+        if logger is None:
+            raise Error.InputError(f"{message}: {path}")
+        logger.warning(_("Skipping path for the source archive: " + message, path=path))
+
+    def on_error(exn: OSError) -> None:
+        problem(f"cannot list directory ({exn.strerror})", str(exn.filename))
+
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=True, onerror=on_error):
+        relpath = os.path.relpath(dirpath, root)
+        archive_dirpath = dest if relpath == "." else os.path.normpath(os.path.join(dest, relpath))
+        yield dirpath, archive_dirpath
+        if _is_symlink_cycle(dirpath, root):
+            dirnames[:] = []
+            continue
+        keep = []
+        for name in sorted(dirnames) + sorted(filenames):
+            path = os.path.join(dirpath, name)
+            if skip_git and name == ".git":
+                continue
+            if not path_really_within(path, within):
+                problem("resolves outside the source directory", path)
+            elif name in dirnames:
+                keep.append(name)
+            else:
+                yield path, os.path.join(archive_dirpath, name)
+        dirnames[:] = keep
+
+
+def _is_symlink_cycle(dirpath: str, root: str) -> bool:
+    real = os.path.realpath(dirpath)
+    while dirpath != root and dirpath != os.path.dirname(dirpath):
+        dirpath = os.path.dirname(dirpath)
+        if os.path.realpath(dirpath) == real:
+            return True
+    return False
+
+
+def _check_source_relative_refs(
+    zip_dir: str,
+    zip_paths: dict[str, str],
+    wdls: dict[str, Tree.Document],
+    logger: logging.Logger,
+) -> None:
+    """
+    Warn about each literal source-relative File/Directory reference in the WDL 1.2+
+    sources that the archive doesn't cover. Problems are warnings: this never fails
+    the archive.
+    """
+    refs = _scan_source_relative_refs(wdls)
+    if not refs:
+        return
+    try:
+        archive_dirs = dict(_additional_source_dirs(zip_paths, wdls))
+    except Error.InputError as exn:
+        logger.warning(
+            _(
+                "Cannot determine how WDL source directories map into the archive;"
+                " source-relative coverage may be misreported",
+                reason=str(exn),
+            )
+        )
+        archive_dirs = {}
+    _warn_uncovered_refs(refs, zip_dir, archive_dirs, logger)
+
+
+def _warn_uncovered_refs(
+    refs: list[_SourceRelativeRef],
+    zip_dir: str,
+    archive_dirs: dict[str, str],
+    logger: logging.Logger,
+) -> None:
+    # warn about each reference the archive doesn't cover (warn, never fail)
+    kind = Lint._SourceRelativePathKind
+    for ref in refs:
+        fields: dict[str, Any] = {"reference": ref.description}
+        if ref.kind == kind.OK:
+            dest = _source_relative_dest(ref, archive_dirs)
+            if dest is not None and _staged_covers(ref, dest, zip_dir):
+                continue
+            message = (
+                "Source-relative path is not included in the archive; add it with --additional"
+            )
+            fields.update(path=ref.literal, dest=dest)
+        elif ref.kind == kind.MISSING and ref.optional:
+            continue
+        else:
+            message = {
+                kind.MISSING: "Source-relative path does not exist",
+                kind.ESCAPES: "Source-relative path resolves outside the WDL source directory",
+                kind.WRONG_KIND: "Source-relative path is not a "
+                + ("directory" if ref.directory else "file"),
+                kind.UNAVAILABLE: "Source-relative path is in a WDL document loaded from a URI,"
+                " so it cannot be packaged",
+            }[ref.kind]
+            fields.update(path=ref.literal)
+            if ref.kind != kind.UNAVAILABLE:
+                fields.update(target=ref.target)
+        logger.warning(_(message, **fields))
+
+
+def _staged_covers(ref: _SourceRelativeRef, dest: str, zip_dir: str) -> bool:
+    # whether the staging directory has the reference's target at dest -- for a directory,
+    # everything in its tree (directory coverage isn't implied by one staged file)
+    try:
+        expected = _expand_ref(ref, dest)
+    except (Error.InputError, OSError):
+        return False
+    return all(os.path.lexists(os.path.join(zip_dir, archive_path)) for _, archive_path in expected)
+
+
+def _git_ls_files(source_dir: str) -> set[str] | None:
+    """
+    Enumerate the files git attributes to ``source_dir``, by running
+    ``git -C <source_dir> ls-files -z --cached --others --exclude-standard``: one
+    command lists tracked files plus untracked files not excluded by git's standard
+    ignore rules (``.gitignore`` files at every level of the work tree,
+    ``.git/info/exclude``, and global excludes), with NUL-separated paths relative to
+    ``source_dir`` (``-z`` leaves non-ASCII names unquoted). Ignore semantics --
+    inheritance, negations, pruning of excluded directories -- are git's own rather
+    than a reimplementation. Returns None if ``source_dir`` isn't in a git work tree,
+    in which case the caller sweeps all files without ignore filtering.
+
+    If git can't be consulted at all (no usable executable, or the command fails for
+    a reason other than "not a repository"), raise :class:`Error.InputError` when
+    there's evidence the directory belongs to a repository (see
+    :func:`_repository_evidence`): silently sweeping everything would bypass the
+    ignore rules the user is relying on. ``--add-all-relative-files`` is an explicit
+    opt-in, so this is its one sanctioned hard failure; absent such evidence, the
+    directory is treated as a plain directory and None is returned.
+    """
+    try:
+        proc = subprocess.run(
+            [
+                "git",
+                "-C",
+                source_dir,
+                "ls-files",
+                "-z",
+                "--cached",
+                "--others",
+                "--exclude-standard",
+            ],
+            capture_output=True,
+            check=False,
+        )
+    except OSError as exn:
+        if _repository_evidence(source_dir):
+            raise Error.InputError(
+                "--add-all-relative-files requires git to enumerate files under the"
+                f" source directory ({source_dir}), but the git executable could not"
+                " be run; install git, or drop --add-all-relative-files and use --add"
+                " instead"
+            ) from exn
+        return None
+    if proc.returncode != 0:
+        if b"not a git repository" in proc.stderr:
+            return None
+        if _repository_evidence(source_dir):
+            stderr_lines = proc.stderr.decode("utf-8", errors="replace").strip().splitlines()
+            detail = stderr_lines[0] if stderr_lines else f"exit status {proc.returncode}"
+            raise Error.InputError(
+                "--add-all-relative-files requires git to enumerate files under the"
+                f" source directory ({source_dir}), but git ls-files failed: {detail};"
+                " install git, or drop --add-all-relative-files and use --add instead"
+            )
+        return None
+    return {os.fsdecode(entry) for entry in proc.stdout.split(b"\0") if entry}
+
+
+def _repository_evidence(source_dir: str) -> bool:
+    """
+    Whether there's evidence ``source_dir`` belongs to a git repository, consulted
+    only when git can't be run: a ``.git`` directory or file (worktrees and
+    submodules use a ``.git`` file) in the directory or any ancestor, or a
+    ``.gitignore`` in the directory, any ancestor, or anywhere in the swept tree.
+    """
+    path = source_dir
+    while True:
+        if os.path.lexists(os.path.join(path, ".git")) or os.path.isfile(
+            os.path.join(path, ".gitignore")
+        ):
+            return True
+        parent = os.path.dirname(path)
+        if parent == path:
+            break
+        path = parent
+    for _dirpath, _dirnames, filenames in os.walk(source_dir):
+        if ".gitignore" in filenames:
+            return True
+    return False
+
+
+def _add_all_relative_files(
+    zip_dir: str,
+    zip_paths: dict[str, str],
+    wdls: dict[str, Tree.Document],
+    added: dict[str, str],
+    archive: str,
+    logger: logging.Logger,
+) -> list[str]:
+    """
+    Stage every file under each WDL source directory (--add-all-relative-files). In
+    a git work tree, the file set is git's own enumeration (see :func:`_git_ls_files`),
+    so ``.git`` internals are never swept and git's ignore rules decide what's
+    included. Outside a git work tree, ignore rules are not emulated: all files under
+    the directory are swept, with an info note logged. Either way, symlinks resolving
+    outside the swept directory are skipped with a warning, mirroring
+    ``--additional``'s safety posture. Files inside git submodules aren't swept: git
+    lists a submodule as a single (gitlink) entry, and skipping one is warned about.
+    Returns the archive paths of the files staged. The archive itself is never swept
+    in, even if it sits in a source directory.
+    """
+    source_dirs = _additional_source_dirs(zip_paths, wdls)
+    exclude_paths = {os.path.realpath(os.path.abspath(archive))}
+    pairs: list[tuple[str, str]] = []
+    for source_dir, archive_dir in source_dirs:
+        root = os.path.realpath(source_dir)
+        git_files = _git_ls_files(root)
+        if git_files is None:
+            logger.info(
+                _(
+                    "Sweeping all files in the source directory; not in a git work tree,"
+                    " so no ignore rules apply",
+                    path=source_dir,
+                )
+            )
+            for path, dest in _walk_tree(root, archive_dir, root, logger, skip_git=True):
+                if os.path.realpath(path) not in exclude_paths:
+                    pairs.append((path, dest))
+            continue
+        for relpath in sorted(git_files):
+            file_path = os.path.join(root, *relpath.split("/"))
+            if os.path.realpath(file_path) in exclude_paths:
+                continue
+            if os.path.isdir(file_path) and not os.path.islink(file_path):
+                # a directory in git's file listing is a submodule (gitlink) entry;
+                # its contents aren't swept
+                logger.warning(
+                    _(
+                        "Skipping submodule for the source archive:"
+                        " --add-all-relative-files does not include files inside git"
+                        " submodules",
+                        path=file_path,
+                    )
+                )
+                continue
+            if not os.path.isfile(file_path):
+                continue  # tracked but since deleted, or a dangling symlink
+            if not path_really_within(file_path, root):
+                logger.warning(
+                    _(
+                        "Skipping file for the source archive:"
+                        " symlink resolves outside the swept directory",
+                        path=file_path,
+                        root=root,
+                    )
+                )
+                continue
+            dest = os.path.normpath(os.path.join(archive_dir, relpath.replace("/", os.sep)))
+            pairs.append((file_path, dest))
+
+    staged = {zip_path: os.path.realpath(abspath) for abspath, zip_path in zip_paths.items()}
+    staged.update(added)
+    # generated files already in the staging directory (MANIFEST.json, and the default
+    # inputs if any) win over swept files of the same name
+    for generated in ("MANIFEST.json", "default_input.json"):
+        generated_path = os.path.join(zip_dir, generated)
+        if os.path.exists(generated_path):
+            staged[generated] = os.path.realpath(generated_path)
+    swept, n_bytes = _stage_files(zip_dir, pairs, staged, logger)
+    logger.info(_("Files included by --add-all-relative-files", files=len(swept), bytes=n_bytes))
+    return swept
+
+
+def _stage_files(
+    zip_dir: str,
+    pairs: list[tuple[str, str]],
+    staged: dict[str, str],
+    logger: logging.Logger,
+) -> tuple[list[str], int]:
+    """
+    Copy (source, archive path) pairs into the staging directory, recording each in
+    ``staged`` (archive path -> source realpath). Something else already at the archive
+    path -- a different file, or a generated one like MANIFEST.json -- is a collision,
+    warned about and skipped. Failures are warnings: the sweep never fails the archive.
+    Returns the archive paths of the files staged, and their total size in bytes.
+    """
+    files: list[str] = []
+    n_bytes = 0
+    for src, dest in pairs:
+        dest_path = os.path.join(zip_dir, dest)
+        if not path_really_within(dest_path, zip_dir):
+            logger.warning(
+                _("Skipping file for the source archive: invalid destination", path=src, dest=dest)
+            )
+            continue
+        if os.path.lexists(dest_path):
+            same = staged.get(dest) == os.path.realpath(src)
+            if not (same or (os.path.isdir(src) and os.path.isdir(dest_path))):
+                logger.warning(
+                    _(
+                        "Skipping file for the source archive: a different file is already"
+                        " staged at this archive path",
+                        path=src,
+                        dest=dest,
+                    )
+                )
+            continue
+        try:
+            if os.path.isdir(src):
+                os.makedirs(dest_path, exist_ok=True)
+            else:
+                os.makedirs(os.path.dirname(dest_path), exist_ok=True)
+                shutil.copyfile(src, dest_path)
+                files.append(dest)
+                n_bytes += os.path.getsize(dest_path)
+        except OSError as exn:
+            with contextlib.suppress(OSError):
+                if os.path.isfile(dest_path):
+                    os.unlink(dest_path)  # don't leave a partial copy
+            logger.warning(
+                _(
+                    "Skipping file for the source archive: could not copy it",
+                    path=src,
+                    dest=dest,
+                    reason=str(exn),
+                )
+            )
+            continue
+        staged[dest] = os.path.realpath(src)
+        logger.info(f"{dest} <= {src}")
+    return files, n_bytes
+
+
 def create_reproducible_archive(zip_dir: str, output_path: str, format: str):
     # write zip/tar archive with internal filenames lexicographically-ordered and all timestamps
     # set to an arbitrary constant
@@ -363,6 +850,7 @@ def create_reproducible_archive(zip_dir: str, output_path: str, format: str):
         for path in pathlib.Path(zip_dir).glob("**/*")  # Finds all files recursively
         if path.is_file()
         or path.is_symlink()  # Symlinks will be included in the zip as normal files
+        or path.is_dir()  # directory entries, so empty directories survive archiving
     ]
     # Sort paths by destination
     src_dest_list.sort(key=lambda x: x[1])
@@ -379,6 +867,12 @@ def _write_no_mtime_zip(zip_archive: str, src_dest_list: list[tuple[pathlib.Path
     with zipfile.ZipFile(zip_archive, "w") as archive:
         for src, dest in src_dest_list:
             # This always sets the mod time at 1980-1-1
+            if src.is_dir() and not src.is_symlink():
+                # directory entry: trailing slash + directory attributes, no content
+                dest_info = zipfile.ZipInfo(str(dest) + "/")
+                dest_info.external_attr = (0o40755 << 16) | 0x10
+                archive.writestr(dest_info, b"")
+                continue
             dest_info = zipfile.ZipInfo(str(dest))
             with (
                 archive.open(dest_info, "w") as archive_file,
@@ -395,6 +889,12 @@ def _write_no_mtime_tar(tar_archive: str, src_dest_list: list[tuple[pathlib.Path
     with tarfile.TarFile(tar_archive, "w") as archive:
         for src, dest in src_dest_list:
             dest_info = tarfile.TarInfo(str(dest))  # Mtime by default at 0
+            if src.is_dir() and not src.is_symlink():
+                dest_info.type = tarfile.DIRTYPE
+                dest_info.mode = 0o755  # TarInfo's default 0644 lacks directory search permission
+                dest_info.size = 0
+                archive.addfile(dest_info)
+                continue
             dest_info.size = os.stat(src).st_size
             with open(src, "rb") as in_file:
                 archive.addfile(dest_info, in_file)
