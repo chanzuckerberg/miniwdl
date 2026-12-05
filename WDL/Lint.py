@@ -971,8 +971,7 @@ class UnknownParameterMeta(Linter):
             obj.effective_wdl_version, WDLVersion.V1_0
         ):
             return
-        inputs = obj.inputs if obj.inputs is not None else obj.postinputs
-        parameter_names = {decl.name for decl in inputs + obj.outputs}
+        parameter_names = {decl.name for decl in (obj.inputs or []) + obj.outputs}
         for name in obj.parameter_meta:
             if name not in parameter_names:
                 self.add(obj, f"parameter_meta key {name!r} does not match a task input or output")
