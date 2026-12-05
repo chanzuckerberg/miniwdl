@@ -1,4 +1,6 @@
 import unittest
+from unittest import mock
+import copy
 import logging
 import tempfile
 import os
@@ -13,7 +15,7 @@ import multiprocessing
 from .context import WDL
 from WDL import Env, StdLib, Tree, Type, Value
 from WDL.runtime.backend.cli_subprocess import SubprocessBase
-from WDL.runtime.task import _eval_task_hints
+from WDL.runtime.task import _eval_task_hints, _validate_hint_override_names
 from WDL.runtime.task_container import TaskContainer
 from testfixtures import log_capture
 
@@ -1958,6 +1960,15 @@ class TestProcessHints(unittest.TestCase):
         self.assertIsNone(self.RecordingContainer.last_instance)
         self.assertEqual(self.RecordingContainer.run_count, 0)
 
+    def _cache_hit_guard_isolated(self):
+        # stub out the cache-key filter, which also resolves (and thereby
+        # validates) override namespaces, so the cache-hit tests isolate the
+        # explicit pre-cache validation: with that validation removed, the
+        # cache would be consulted (and hit) instead of raising
+        return mock.patch.object(
+            WDL.runtime.task, "_without_hint_overrides", lambda avail, inputs: inputs
+        )
+
     def test_cache_hit_cannot_bypass_block_hint_override(self):
         # standalone task runs validate hint overrides before the call cache
         # lookup, so a cache hit cannot bypass rejection of an override
@@ -1998,7 +2009,7 @@ class TestProcessHints(unittest.TestCase):
         # run_local_task wraps task-run failures in RunFailed; the InputError
         # surfaces as its cause (previously, the cache hit would instead have
         # returned the cached outputs with no error at all)
-        with self.assertRaises(WDL.runtime.RunFailed) as ctx:
+        with self._cache_hit_guard_isolated(), self.assertRaises(WDL.runtime.RunFailed) as ctx:
             WDL.runtime.run_local_task(
                 self._cfg,
                 task,
@@ -2044,7 +2055,10 @@ class TestProcessHints(unittest.TestCase):
                 namespace="hinted",
             )
             cache = HitCache()
-            with self.assertRaises(WDL.runtime.RunFailed, msg=str(spellings)) as ctx:
+            with (
+                self._cache_hit_guard_isolated(),
+                self.assertRaises(WDL.runtime.RunFailed, msg=str(spellings)) as ctx,
+            ):
                 WDL.runtime.run_local_task(
                     self._cfg,
                     task,
@@ -2059,6 +2073,48 @@ class TestProcessHints(unittest.TestCase):
             self.assertIn("maxMemory", str(cause), msg=str(spellings))
             self.assertIn("max_memory", str(cause), msg=str(spellings))
             self.assertEqual(cache.get_calls, 0, msg=str(spellings))
+
+    def test_cache_hit_cannot_bypass_invalid_override_name(self):
+        # likewise, an override name that isn't a valid identifier (here a
+        # StructuredLogMessage field name) is rejected before the cache lookup
+        class HitCache:
+            def __init__(self):
+                self.get_calls = 0
+
+            def flock(self, *args, **kwargs):
+                pass
+
+            def get(self, key, inputs, outputs):
+                self.get_calls += 1
+                return {"out": WDL.Value.String("cached")}
+
+        doc = WDL.parse_document(
+            """version 1.2
+            task hinted {
+                command <<< echo hello >>>
+                output { String out = "done" }
+                hints { max_cpu: 2 }
+            }
+            """
+        )
+        doc.typecheck()
+        task = doc.tasks[0]
+        # raw bindings: values_from_json() itself rejects such names while
+        # parsing, so this route (e.g. a plugin or another programmatic
+        # caller) is the one the run-time validation guards
+        inputs = WDL.Env.Bindings().bind("hints._message", WDL.Value.String("x"))
+        cache = HitCache()
+        with self._cache_hit_guard_isolated(), self.assertRaises(WDL.runtime.RunFailed) as ctx:
+            WDL.runtime.run_local_task(
+                self._cfg,
+                task,
+                inputs,
+                run_dir=self._dir,
+                _cache=cache,
+                logger_prefix=[self.id()],
+            )
+        self.assertIsInstance(ctx.exception.__cause__, WDL.Error.InputError)
+        self.assertEqual(cache.get_calls, 0)
 
     def _cache_cfg(self):
         cfg = WDL.runtime.config.Loader(self._logger, [])
@@ -2126,12 +2182,1315 @@ class TestProcessHints(unittest.TestCase):
         run({"wf.t2.hints.max_cpu": 16})
         self.assertEqual(self.RecordingContainer.run_count, 2)
 
+    def test_workflow_cache_hit_cannot_bypass_invalid_override_name(self):
+        # with the call cache populated, a workflow run carrying an invalid
+        # override name (with the same ordinary inputs as the warm run, so
+        # its calls would be served from the cache) is still rejected before
+        # any task runs
+        cfg = self._cache_cfg()
+        doc = WDL.parse_document(self.WORKFLOW_WDL)
+        doc.typecheck()
+        wf = doc.workflow
+
+        def run(inputs_json):
+            inputs = WDL.values_from_json(
+                inputs_json, wf.available_inputs, wf.required_inputs, namespace="wf"
+            )
+            return WDL.runtime.run_local_workflow(cfg, wf, inputs, run_dir=self._dir)
+
+        _, outputs = run({"wf.t2.hints.max_cpu": 8})
+        self.assertEqual(WDL.values_to_json(outputs), {"out": "one"})
+        self.assertEqual(self.RecordingContainer.run_count, 2)
+        # sanity: the cache is warm -- a valid re-run doesn't re-run any task
+        run({"wf.t2.hints.max_cpu": 16})
+        self.assertEqual(self.RecordingContainer.run_count, 2)
+        # raw bindings: values_from_json() itself rejects such names while
+        # parsing, so this route (a programmatic caller) is the one the
+        # run-time validation guards
+        bad_inputs = WDL.Env.Bindings().bind("t2.hints._message", WDL.Value.String("x"))
+        with self.assertRaises(WDL.Error.InputError) as ctx:
+            WDL.runtime.run_local_workflow(cfg, wf, bad_inputs, run_dir=self._dir)
+        self.assertIn("'_message'", str(ctx.exception))
+        self.assertEqual(self.RecordingContainer.run_count, 2)
+
     def test_workflow_run_with_ordinary_hint_override(self):
         # positive control: an ordinary (top-level, undeclared) hint override
         # doesn't trip the startup validation, and the workflow runs through
         _, outputs = self._run_workflow({"wf.t2.hints.max_cpu": 8})
         self.assertEqual(WDL.values_to_json(outputs), {"out": "one"})
         self.assertEqual(self.RecordingContainer.run_count, 2)
+
+
+class TestOverrideNameValidation(unittest.TestCase):
+    """
+    Overrides supplied under the requirements/runtime/hints namespaces name
+    keys the task could have declared in the corresponding section, so their
+    names must be identifiers (a letter, followed by letters, digits, and
+    underscores) -- the grammar's rule for source-declared keys. Invalid
+    names are input errors at launch-input parsing, at workflow startup,
+    and in the raw-bindings (Python API) path -- never a downstream
+    TypeError (a "_message" override name otherwise collides with the
+    structured-logging constructor when the values are logged).
+    """
+
+    class RecordingContainer(TaskContainer):
+        # most recent instance, kept on the class because run_local_task
+        # instantiates the container itself
+        last_instance = None
+        # number of task commands actually run, across all instances
+        run_count = 0
+
+        @classmethod
+        def global_init(cls, cfg, logger):
+            pass
+
+        @classmethod
+        def detect_resource_limits(cls, cfg, logger):
+            # generous, so process_runtime() doesn't adjust values to them
+            return {"cpu": 1024, "mem_bytes": 1 << 40}
+
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            type(self).last_instance = self
+
+        def _run(self, logger, terminating, command):
+            type(self).run_count += 1
+            return 0
+
+    TASK_WDL = """version 1.2
+    task t {
+        command <<< echo hello >>>
+        output { String out = "done" }
+        hints { max_cpu: 2 }
+    }
+    """
+
+    WORKFLOW_WDL = """version 1.2
+    task t1 {
+        command <<< echo one >>>
+        output { String out = "one" }
+    }
+    task t2 {
+        input { String s }
+        command <<< echo ~{s} >>>
+        output { String out = s }
+        hints { max_cpu: 2 }
+    }
+    workflow wf {
+        call t1
+        call t2 {
+            input: s = t1.out
+        }
+        output {
+            String out = t2.out
+        }
+    }
+    """
+
+    def setUp(self):
+        self._dir = tempfile.mkdtemp(prefix="miniwdl_test_override_names_")
+        self._logger = logging.getLogger(self.id())
+        self.RecordingContainer.last_instance = None
+        self.RecordingContainer.run_count = 0
+        self._cfg = WDL.runtime.config.Loader(self._logger, [])
+        self._cfg.override({"scheduler": {"container_backend": "override_name_test"}})
+        WDL.runtime.task_container._backends["override_name_test"] = self.RecordingContainer
+        self.addCleanup(WDL.runtime.task_container._backends.pop, "override_name_test", None)
+
+    def tearDown(self):
+        shutil.rmtree(self._dir)
+
+    def _task(self):
+        doc = WDL.parse_document(self.TASK_WDL)
+        doc.typecheck()
+        return doc.tasks[0]
+
+    def test_launch_inputs_reject_invalid_override_names(self):
+        # every non-identifier shape is an input error at launch-input
+        # parsing, in all three override namespaces
+        task = self._task()
+        for namespace in ("requirements", "runtime", "hints"):
+            for name in ("_message", "9cpu", "foo.bar", "foo-bar", "bad name", ""):
+                key = f"t.{namespace}.{name}"
+                with self.assertRaises(WDL.Error.InputError, msg=key) as ctx:
+                    WDL.values_from_json(
+                        {key: 1},
+                        task.available_inputs,
+                        task.required_inputs,
+                        namespace="t",
+                    )
+                if name:
+                    self.assertIn(name, str(ctx.exception), msg=key)
+
+    def test_launch_inputs_accept_valid_override_names(self):
+        # identifiers with digits/underscores after the first letter are
+        # accepted as overrides in all three namespaces
+        task = self._task()
+        inputs = WDL.values_from_json(
+            {
+                "t.runtime.cpu": 2,
+                "t.runtime.mem_GB2": "4 GB",
+                "t.requirements.max_retries9": 1,
+                "t.hints.max_cpu": 4,
+                "t.hints.x": True,
+            },
+            task.available_inputs,
+            task.required_inputs,
+            namespace="t",
+        )
+        self.assertEqual(inputs["runtime.cpu"], WDL.Value.Int(2))
+        self.assertEqual(inputs["hints.max_cpu"], WDL.Value.Int(4))
+
+    def test_raw_bindings_reject_invalid_override_names(self):
+        # inputs built through the Python API, bypassing launch-input
+        # parsing, are rejected by run_local_task before anything runs --
+        # including the "_message" names that otherwise crash the
+        # structured-logging call inside process_runtime()/process_hints()
+        task = self._task()
+        for name in (
+            "runtime._message",
+            "runtime.foo.bar",
+            "requirements.9cpu",
+            "hints._message",
+        ):
+            inputs = Env.Bindings().bind(name, WDL.Value.Int(1))
+            with self.assertRaises(WDL.runtime.RunFailed, msg=name) as ctx:
+                WDL.runtime.run_local_task(
+                    self._cfg, task, inputs, run_dir=self._dir, logger_prefix=[self.id()]
+                )
+            self.assertIsInstance(ctx.exception.__cause__, WDL.Error.InputError, msg=name)
+            self.assertIn(name.split(".", 1)[1], str(ctx.exception.__cause__), msg=name)
+        self.assertIsNone(self.RecordingContainer.last_instance)
+        self.assertEqual(self.RecordingContainer.run_count, 0)
+
+    def test_workflow_startup_rejects_invalid_override_names(self):
+        # a bad override for t2 is rejected at workflow startup, before t1
+        # (or any task) runs -- for runtime and hints overrides alike
+        doc = WDL.parse_document(self.WORKFLOW_WDL)
+        doc.typecheck()
+        wf = doc.workflow
+        for name in ("t2.runtime._message", "t2.hints._message"):
+            inputs = Env.Bindings().bind(name, WDL.Value.Int(1))
+            with self.assertRaises(WDL.Error.InputError, msg=name):
+                WDL.runtime.workflow.run_local_workflow(
+                    self._cfg, wf, inputs, run_dir=self._dir
+                )
+            self.assertIsNone(self.RecordingContainer.last_instance)
+            self.assertEqual(self.RecordingContainer.run_count, 0)
+
+    def test_workflow_startup_rejects_invalid_override_name_in_subworkflow(self):
+        # the startup validation recurses into subworkflows for runtime
+        # overrides as it does for hint overrides
+        with open(os.path.join(self._dir, "lib.wdl"), "w") as f:
+            f.write(
+                """version 1.2
+                task hinted {
+                    command <<< echo hello >>>
+                    output { String out = "done" }
+                }
+                workflow sub {
+                    call hinted
+                    output { String out = hinted.out }
+                }
+                """
+            )
+        with open(os.path.join(self._dir, "main.wdl"), "w") as f:
+            f.write(
+                """version 1.2
+                import "lib.wdl" as lib
+                workflow wf {
+                    call lib.sub as sub
+                    output { String out = sub.out }
+                }
+                """
+            )
+        doc = WDL.load(os.path.join(self._dir, "main.wdl"))  # (load typechecks)
+        wf = doc.workflow
+        inputs = Env.Bindings().bind("sub.hinted.runtime._message", WDL.Value.Int(1))
+        with self.assertRaises(WDL.Error.InputError):
+            WDL.runtime.workflow.run_local_workflow(self._cfg, wf, inputs, run_dir=self._dir)
+        self.assertIsNone(self.RecordingContainer.last_instance)
+        self.assertEqual(self.RecordingContainer.run_count, 0)
+
+    def test_valid_overrides_run_end_to_end(self):
+        # positive control: valid override names (including digits and
+        # underscores after the first letter) are delivered as usual
+        task = self._task()
+        inputs = WDL.values_from_json(
+            {
+                "t.runtime.cpu": 2,
+                "t.hints.max_cpu": 4,
+                "t.hints.custom_1": "x",
+            },
+            task.available_inputs,
+            task.required_inputs,
+            namespace="t",
+        )
+        _, outputs = WDL.runtime.run_local_task(
+            self._cfg, task, inputs, run_dir=self._dir, logger_prefix=[self.id()]
+        )
+        self.assertEqual(WDL.values_to_json(outputs), {"out": "done"})
+        container = self.RecordingContainer.last_instance
+        self.assertIsNotNone(container)
+        self.assertEqual(container.hints_values["max_cpu"], WDL.Value.Int(4))
+        self.assertEqual(container.hints_values["custom_1"], WDL.Value.String("x"))
+        self.assertEqual(container.runtime_values["cpu"], 2)
+
+    def test_structured_log_message_accepts_self_field(self):
+        # "self" is a valid override name (an identifier), so it must be
+        # usable as a structured-logging field name: the message
+        # constructor's parameters are positional-only, so such fields land
+        # in the keyword arguments instead of colliding with them
+        msg = WDL._util.StructuredLogMessage("hello", self="x", _message="y")
+        self.assertEqual(msg.message, "hello")
+        self.assertEqual(msg.kwargs, {"self": "x", "_message": "y"})
+
+    def test_self_named_overrides_run_end_to_end(self):
+        # overrides named "self" are delivered like any other; logging the
+        # evaluated runtime/hint values -- which expands their names into
+        # the structured-logging constructor -- must not raise TypeError
+        task = self._task()
+        inputs = WDL.values_from_json(
+            {
+                "t.runtime.self": 2,
+                "t.hints.self": 1,
+            },
+            task.available_inputs,
+            task.required_inputs,
+            namespace="t",
+        )
+        _, outputs = WDL.runtime.run_local_task(
+            self._cfg, task, inputs, run_dir=self._dir, logger_prefix=[self.id()]
+        )
+        self.assertEqual(WDL.values_to_json(outputs), {"out": "done"})
+        container = self.RecordingContainer.last_instance
+        self.assertIsNotNone(container)
+        self.assertEqual(container.hints_values["self"], WDL.Value.Int(1))
+
+    def test_plugin_substituted_inputs_validated(self):
+        # inputs a plugin substitutes are validated on receipt, like the
+        # original inputs: an invalid override name among the substitutes is
+        # rejected before the task runs (previously this relied on the
+        # evaluators repeating the checks on every attempt)
+        task = self._task()
+        bad_inputs = WDL.Env.Bindings().bind("hints._message", WDL.Value.String("x"))
+
+        def substituting_plugin(cfg, logger, task, run_id, run_dir, **recv):
+            recv["inputs"] = bad_inputs
+            recv = yield recv
+            recv = yield recv
+            yield recv
+
+        inputs = WDL.values_from_json(
+            {}, task.available_inputs, task.required_inputs, namespace="t"
+        )
+        with self.assertRaises(WDL.runtime.RunFailed) as ctx:
+            WDL.runtime.run_local_task(
+                self._cfg,
+                task,
+                inputs,
+                run_dir=self._dir,
+                logger_prefix=[self.id()],
+                _plugins=[substituting_plugin],
+            )
+        self.assertIsInstance(ctx.exception.__cause__, WDL.Error.InputError)
+        self.assertEqual(self.RecordingContainer.run_count, 0)
+
+
+class TestPerAttemptEvaluation(unittest.TestCase):
+    """
+    Requirements and hints are (re)evaluated before each task attempt, with
+    process_runtime() and process_hints() called before each attempt;
+    runtime_values is rebuilt on each call, and the retry budget comes from the
+    first attempt's evaluation. In WDL 1.3 (version development) the
+    expressions can use the pre-evaluation task.attempt and task.previous.
+    """
+
+    class AttemptRecordingContainer(TaskContainer):
+        # most recent instance, kept on the class because run_local_task
+        # instantiates the container itself
+        last_instance = None
+        # number of task commands actually run, across all instances
+        run_count = 0
+        # _run() fails while run_count <= fail_until
+        fail_until = 0
+
+        @classmethod
+        def global_init(cls, cfg, logger):
+            pass
+
+        @classmethod
+        def detect_resource_limits(cls, cfg, logger):
+            return {"cpu": 1024, "mem_bytes": 1 << 40}
+
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.events = []  # ("runtime"|"hints", delivered dict) in call order
+            self.struct_at_run = []  # (attempt, previous memory) per command run
+            self.runtime_values_at_run = []
+            self.commands_at_run = []  # rendered command per command run
+            type(self).last_instance = self
+
+        def process_runtime(self, logger, runtime_eval):
+            self.events.append(("runtime", dict(runtime_eval)))
+            super().process_runtime(logger, runtime_eval)
+            if len([e for e in self.events if e[0] == "runtime"]) == 1:
+                # marker set only while processing the first attempt; it must
+                # not leak into later attempts' runtime_values
+                self.runtime_values["first_attempt_only"] = True
+
+        def process_hints(self, logger, hints_eval):
+            self.events.append(("hints", dict(hints_eval)))
+            super().process_hints(logger, hints_eval)
+
+        def _run(self, logger, terminating, command):
+            type(self).run_count += 1
+            struct = self.task_runtime_info_struct
+            previous_memory = None
+            if struct is not None and "previous" in struct.value:
+                previous_memory = struct.value["previous"].value["memory"]
+                previous_memory = (
+                    None if isinstance(previous_memory, WDL.Value.Null) else previous_memory.value
+                )
+            self.struct_at_run.append(
+                (
+                    struct.value["attempt"].value if struct is not None else None,
+                    previous_memory,
+                )
+            )
+            self.runtime_values_at_run.append(dict(self.runtime_values))
+            self.commands_at_run.append(command)
+            return 1 if type(self).run_count <= type(self).fail_until else 0
+
+    def setUp(self):
+        self._dir = tempfile.mkdtemp(prefix="miniwdl_test_attempts_")
+        self._logger = logging.getLogger(self.id())
+        self.AttemptRecordingContainer.last_instance = None
+        self.AttemptRecordingContainer.run_count = 0
+        self.AttemptRecordingContainer.fail_until = 0
+        self._cfg = WDL.runtime.config.Loader(self._logger, [])
+        self._cfg.override({"scheduler": {"container_backend": "attempt_recording_test"}})
+        WDL.runtime.task_container._backends["attempt_recording_test"] = (
+            self.AttemptRecordingContainer
+        )
+        self.addCleanup(
+            WDL.runtime.task_container._backends.pop, "attempt_recording_test", None
+        )
+
+    def tearDown(self):
+        shutil.rmtree(self._dir)
+
+    def _run_with_container(self, container_cls, wdl, plugins=None):
+        # run a task on a one-off registered subclass of the recording
+        # container backend; returns the outputs as JSON
+        backend = "attempt_recording_custom_" + container_cls.__name__
+        WDL.runtime.task_container._backends[backend] = container_cls
+        self.addCleanup(WDL.runtime.task_container._backends.pop, backend, None)
+        cfg = WDL.runtime.config.Loader(self._logger, [])
+        cfg.override({"scheduler": {"container_backend": backend}})
+        doc = WDL.parse_document(wdl)
+        doc.typecheck()
+        task = doc.tasks[0]
+        inputs = WDL.values_from_json(
+            {}, task.available_inputs, task.required_inputs, namespace=task.name
+        )
+        _, outputs = WDL.runtime.run_local_task(
+            cfg, task, inputs, run_dir=self._dir, logger_prefix=[self.id()], _plugins=plugins
+        )
+        return WDL.values_to_json(outputs)
+
+    def _run_task(self, wdl, plugins=None, inputs_json=None):
+        doc = WDL.parse_document(wdl)
+        doc.typecheck()
+        task = doc.tasks[0]
+        inputs = WDL.values_from_json(
+            inputs_json or {}, task.available_inputs, task.required_inputs, namespace=task.name
+        )
+        _, outputs = WDL.runtime.run_local_task(
+            self._cfg,
+            task,
+            inputs,
+            run_dir=self._dir,
+            logger_prefix=[self.id()],
+            _plugins=plugins,
+        )
+        return WDL.values_to_json(outputs)
+
+    def test_per_attempt_values_development(self):
+        self.AttemptRecordingContainer.fail_until = 1
+        outputs = self._run_task(
+            """version development
+            task retrying {
+                command <<< echo hi >>>
+                output { String out = "done" }
+                requirements {
+                    memory: 256 * (2 ** task.attempt)
+                    max_retries: 2
+                }
+                hints {
+                    max_memory: 256 * (2 ** task.attempt)
+                    prev_memory: select_first([task.previous.memory, -1])
+                }
+            }
+            """
+        )
+        self.assertEqual(outputs, {"out": "done"})
+        container = self.AttemptRecordingContainer.last_instance
+        self.assertIsNotNone(container)
+        # both hooks called once per attempt, runtime before hints
+        self.assertEqual(
+            [kind for kind, _ in container.events],
+            ["runtime", "hints", "runtime", "hints"],
+        )
+        runtime_evals = [d for kind, d in container.events if kind == "runtime"]
+        self.assertEqual(
+            [d["memory"] for d in runtime_evals],
+            [WDL.Value.Int(256), WDL.Value.Int(512)],
+        )
+        self.assertEqual(
+            [d for kind, d in container.events if kind == "hints"],
+            [
+                {"max_memory": WDL.Value.Int(256), "prev_memory": WDL.Value.Int(-1)},
+                {"max_memory": WDL.Value.Int(512), "prev_memory": WDL.Value.Int(256)},
+            ],
+        )
+        # the task.* struct reflects the current attempt; task.previous is
+        # all-None on the first attempt, then carries the previous attempt's
+        # computed requirements
+        self.assertEqual(container.struct_at_run, [(0, None), (1, 256)])
+        # runtime_values rebuilt per attempt: the fresh memory reservation is
+        # in place, and the first attempt's marker didn't carry over
+        self.assertEqual(container.runtime_values_at_run[0]["memory_reservation"], 256)
+        self.assertIn("first_attempt_only", container.runtime_values_at_run[0])
+        self.assertEqual(container.runtime_values_at_run[1]["memory_reservation"], 512)
+        self.assertNotIn("first_attempt_only", container.runtime_values_at_run[1])
+        self.assertEqual(self.AttemptRecordingContainer.run_count, 2)
+
+    def test_max_retries_from_first_attempt(self):
+        self.AttemptRecordingContainer.fail_until = 2
+        outputs = self._run_task(
+            """version development
+            task retry_budget {
+                command <<< echo hi >>>
+                output { String out = "done" }
+                requirements {
+                    max_retries: 2 - task.attempt
+                }
+            }
+            """
+        )
+        self.assertEqual(outputs, {"out": "done"})
+        # the first attempt's evaluation allows two retries; the budget isn't
+        # re-read from later attempts' evaluations (which allow fewer)
+        self.assertEqual(self.AttemptRecordingContainer.run_count, 3)
+
+    @staticmethod
+    def _command_changing_plugin(cfg, logger, task, run_id, run_dir, **recv):
+        recv = yield recv
+        recv["command"] += "\n# changed by plugin"
+        recv = yield recv
+        yield recv
+
+    def test_plugin_changed_command_retries_with_invariant_task_member(self):
+        # a plugin-changed command may still retry when the command references
+        # only task members whose values cannot change between attempts
+        # (task.name): the retry guard covers only retry-varying references
+        self.AttemptRecordingContainer.fail_until = 1
+        outputs = self._run_task(
+            """version development
+            task retrying {
+                command <<< echo ~{task.name} >>>
+                output { String out = "done" }
+                requirements { max_retries: 1 }
+            }
+            """,
+            plugins=[self._command_changing_plugin],
+        )
+        self.assertEqual(outputs, {"out": "done"})
+        self.assertEqual(self.AttemptRecordingContainer.run_count, 2)
+
+    def test_plugin_changed_command_cannot_retry_with_task_previous(self):
+        # ...but not when the command references a retry-varying member:
+        # the plugin-changed command can't be re-evaluated for the retry
+        self.AttemptRecordingContainer.fail_until = 1
+        with self.assertRaises(WDL.runtime.RunFailed) as ctx:
+            self._run_task(
+                """version development
+                task retrying {
+                    command <<< echo ~{select_first([task.previous.memory, -1])} >>>
+                    output { String out = "done" }
+                    requirements {
+                        memory: 256
+                        max_retries: 1
+                    }
+                }
+                """,
+                plugins=[self._command_changing_plugin],
+            )
+        self.assertIsInstance(ctx.exception.__cause__, WDL.Error.RuntimeError)
+        self.assertIn("task.previous", str(ctx.exception.__cause__))
+        self.assertEqual(self.AttemptRecordingContainer.run_count, 1)
+
+    def test_plugin_edit_to_attempt_invariant_value_persists_on_retry(self):
+        # a plugin that processes the task's inputs, command, and outputs
+        # changes a runtime value whose expression doesn't reference the
+        # attempt context: the value would re-evaluate identically on the
+        # retry, so the plugin's first-attempt value is reapplied after
+        # the retry refresh and the retry runs with the edited value
+        def my_plugin(cfg, logger, task, run_id, run_dir, **recv):
+            recv = yield recv
+            recv["container"].runtime_values["memory_reservation"] = 424242
+            recv = yield recv
+            yield recv
+
+        self.AttemptRecordingContainer.fail_until = 1
+        with self.assertLogs(self._logger, level="WARNING") as logs:
+            outputs = self._run_task(
+                """version development
+                task invariant_edit {
+                    command <<< echo hi >>>
+                    output { String out = "done" }
+                    requirements {
+                        memory: 256
+                        max_retries: 1
+                    }
+                }
+                """,
+                plugins=[my_plugin],
+            )
+        self.assertEqual(outputs, {"out": "done"})
+        container = self.AttemptRecordingContainer.last_instance
+        self.assertIsNotNone(container)
+        self.assertEqual(
+            [rv["memory_reservation"] for rv in container.runtime_values_at_run],
+            [424242, 424242],
+        )
+        self.assertEqual(self.AttemptRecordingContainer.run_count, 2)
+        # nothing was discarded, so no discard warning is logged
+        self.assertFalse(any("not reapplied" in o for o in logs.output))
+
+    def test_plugin_edit_to_attempt_dependent_value_fails_retry(self):
+        # a plugin changes a runtime value whose expression references
+        # the attempt context: the retry would re-evaluate the expression
+        # (discarding the edit), and the edited value can't be carried
+        # into the re-evaluation, so the retry fails instead of running
+        def my_plugin(cfg, logger, task, run_id, run_dir, **recv):
+            recv = yield recv
+            recv["container"].runtime_values["memory_reservation"] = 424242
+            recv = yield recv
+            yield recv
+
+        self.AttemptRecordingContainer.fail_until = 1
+        with self.assertRaises(WDL.runtime.RunFailed) as ctx:
+            self._run_task(
+                """version development
+                task dependent_edit {
+                    command <<< echo hi >>>
+                    output { String out = "done" }
+                    requirements {
+                        memory: 256 * (2 ** task.attempt)
+                        max_retries: 1
+                    }
+                }
+                """,
+                plugins=[my_plugin],
+            )
+        self.assertIsInstance(ctx.exception.__cause__, WDL.Error.RuntimeError)
+        self.assertIn("memory_reservation", str(ctx.exception.__cause__))
+        # the retry never ran
+        self.assertEqual(self.AttemptRecordingContainer.run_count, 1)
+
+    def test_plugin_edit_persists_only_for_attempt_invariant_values(self):
+        # the attempt context is referenced only by the memory expression;
+        # the plugin edits cpu instead: the retry proceeds, cpu keeps the
+        # plugin's value, and memory re-evaluates for the new attempt
+        def my_plugin(cfg, logger, task, run_id, run_dir, **recv):
+            recv = yield recv
+            recv["container"].runtime_values["cpu"] = 7
+            recv = yield recv
+            yield recv
+
+        self.AttemptRecordingContainer.fail_until = 1
+        outputs = self._run_task(
+            """version development
+            task mixed_edit {
+                command <<< echo hi >>>
+                output { String out = "done" }
+                requirements {
+                    memory: 256 * (2 ** task.attempt)
+                    cpu: 2
+                    max_retries: 1
+                }
+            }
+            """,
+            plugins=[my_plugin],
+        )
+        self.assertEqual(outputs, {"out": "done"})
+        container = self.AttemptRecordingContainer.last_instance
+        self.assertIsNotNone(container)
+        self.assertEqual(
+            [(rv["cpu"], rv["memory_reservation"]) for rv in container.runtime_values_at_run],
+            [(7, 256), (7, 512)],
+        )
+        self.assertEqual(self.AttemptRecordingContainer.run_count, 2)
+
+    def test_plugin_runtime_edits_persist_on_retry(self):
+        # a plugin that processes the task's inputs, command, and outputs
+        # (the "task" entry-point plugin kind; not a container backend)
+        # processes the command and container only on the first attempt,
+        # but its edits to attempt-invariant runtime values -- an added
+        # entry, a changed entry, and a removed entry alike -- are
+        # reapplied after the retry refresh rebuilds runtime_values, so
+        # the retry runs with the edited values
+        class PlantingContainer(self.AttemptRecordingContainer):
+            def process_runtime(self, logger, runtime_eval):
+                super().process_runtime(logger, runtime_eval)
+                # planted on every attempt, so only the plugin patch can
+                # keep it removed on the retry
+                self.runtime_values["planted"] = "original"
+
+        def my_plugin(cfg, logger, task, run_id, run_dir, **recv):
+            recv = yield recv
+            recv["container"].runtime_values["plugin_marker"] = "kept"
+            recv["container"].runtime_values["memory_reservation"] = 424242
+            del recv["container"].runtime_values["planted"]
+            recv = yield recv
+            yield recv
+
+        PlantingContainer.run_count = 0
+        PlantingContainer.fail_until = 1
+        outputs = self._run_with_container(
+            PlantingContainer,
+            """version development
+            task retrying {
+                command <<< echo hi >>>
+                output { String out = "done" }
+                requirements {
+                    memory: 256
+                    max_retries: 1
+                }
+            }
+            """,
+            plugins=[my_plugin],
+        )
+        self.assertEqual(outputs, {"out": "done"})
+        container = PlantingContainer.last_instance
+        self.assertIsNotNone(container)
+        # both attempts ran with the plugin's values in place (and the
+        # entry it removed still gone, although the backend replanted it
+        # during the retry refresh)
+        for rv in container.runtime_values_at_run:
+            self.assertEqual(rv["plugin_marker"], "kept")
+            self.assertEqual(rv["memory_reservation"], 424242)
+            self.assertNotIn("planted", rv)
+        self.assertEqual(PlantingContainer.run_count, 2)
+
+    def test_task_previous_unaffected_by_persisting_plugin_edit(self):
+        # across three attempts: the plugin's edit to an attempt-invariant
+        # entry persists on every attempt, while the attempt-dependent
+        # memory requirement re-evaluates per attempt and task.previous
+        # keeps exposing the attempts' evaluated requirements (never the
+        # plugin's values)
+        def my_plugin(cfg, logger, task, run_id, run_dir, **recv):
+            recv = yield recv
+            recv["container"].runtime_values["plugin_marker"] = "kept"
+            recv = yield recv
+            yield recv
+
+        self.AttemptRecordingContainer.fail_until = 99
+        with self.assertRaises(WDL.runtime.RunFailed):
+            self._run_task(
+                """version development
+                task edited {
+                    command <<< echo hi >>>
+                    output { String out = "done" }
+                    requirements {
+                        memory: 256 * (2 ** task.attempt)
+                        max_retries: 2
+                    }
+                }
+                """,
+                plugins=[my_plugin],
+            )
+        container = self.AttemptRecordingContainer.last_instance
+        self.assertIsNotNone(container)
+        self.assertEqual(
+            [rv["memory_reservation"] for rv in container.runtime_values_at_run],
+            [256, 512, 1024],
+        )
+        self.assertEqual(
+            [rv["plugin_marker"] for rv in container.runtime_values_at_run],
+            ["kept", "kept", "kept"],
+        )
+        self.assertEqual(container.struct_at_run, [(0, None), (1, 256), (2, 512)])
+        self.assertEqual(self.AttemptRecordingContainer.run_count, 3)
+
+    def test_plugin_in_place_runtime_edit_applies_to_first_attempt_only(self):
+        # a plugin may edit a nested runtime value in place (here the env
+        # dict, without rebinding the top-level key). The shallow
+        # name/value comparison used to detect edits can't see an in-place
+        # nested edit -- the documented limit of the detection -- so it is
+        # neither reapplied on the retry (the refresh rebuilds the value)
+        # nor treated as an edit to an attempt-dependent value.
+        def my_plugin(cfg, logger, task, run_id, run_dir, **recv):
+            recv = yield recv
+            recv["container"].runtime_values["env"]["PLUGIN_MARKER"] = "1"
+            recv = yield recv
+            yield recv
+
+        self.AttemptRecordingContainer.fail_until = 1
+        outputs = self._run_task(
+            """version development
+            task in_place {
+                command <<< echo hi >>>
+                output { String out = "done" }
+                requirements { max_retries: 1 }
+            }
+            """,
+            plugins=[my_plugin],
+        )
+        self.assertEqual(outputs, {"out": "done"})
+        container = self.AttemptRecordingContainer.last_instance
+        self.assertIsNotNone(container)
+        self.assertEqual(container.runtime_values_at_run[0]["env"].get("PLUGIN_MARKER"), "1")
+        self.assertNotIn("PLUGIN_MARKER", container.runtime_values_at_run[1]["env"])
+
+    def test_command_and_outputs_observe_attempt_and_previous(self):
+        # across three attempts the command is re-rendered with each attempt's
+        # task.attempt and task.previous; the output section then observes the
+        # final attempt's task.previous -- the requirements computed for the
+        # attempt before it (the successful attempt itself is never snapshotted)
+        self.AttemptRecordingContainer.fail_until = 2
+        outputs = self._run_task(
+            """version development
+            task observing {
+                command <<<
+                    echo ~{task.attempt} ~{select_first([task.previous.memory, 0])}
+                >>>
+                output {
+                    Int prev_memory = select_first([task.previous.memory, -1])
+                }
+                requirements {
+                    memory: 256 * (2 ** task.attempt)
+                    max_retries: 2
+                }
+            }
+            """
+        )
+        self.assertEqual(outputs, {"prev_memory": 512})
+        container = self.AttemptRecordingContainer.last_instance
+        self.assertIsNotNone(container)
+        self.assertEqual(
+            [c.split() for c in container.commands_at_run],
+            [["echo", "0", "0"], ["echo", "1", "256"], ["echo", "2", "512"]],
+        )
+        self.assertEqual(self.AttemptRecordingContainer.run_count, 3)
+
+    def test_refresh_failure_aborts_without_running_command(self):
+        # if re-evaluating the requirements for a retry attempt fails, the run
+        # fails at that point; the command isn't run again
+        self.AttemptRecordingContainer.fail_until = 1
+        with self.assertRaises(WDL.runtime.RunFailed) as ctx:
+            self._run_task(
+                """version development
+                task refresh_fails {
+                    command <<< echo hi >>>
+                    output { String out = "done" }
+                    requirements {
+                        memory: 256 / (1 - task.attempt)
+                        max_retries: 1
+                    }
+                }
+                """
+            )
+        self.assertIsInstance(ctx.exception.__cause__, WDL.Error.EvalError)
+        self.assertEqual(self.AttemptRecordingContainer.run_count, 1)
+
+    def test_opaque_runtime_value_tolerated(self):
+        # a backend may keep opaque objects (e.g. a lock) in runtime_values;
+        # nothing in the retry machinery copies or walks them -- the
+        # plugin-edit detection compares the lock only to itself, and the
+        # patch that reapplies edits holds references only -- while a
+        # plugin's added entry persists across the retry
+        class LockContainer(self.AttemptRecordingContainer):
+            def process_runtime(self, logger, runtime_eval):
+                super().process_runtime(logger, runtime_eval)
+                self.runtime_values["opaque_lock"] = threading.Lock()
+
+        def my_plugin(cfg, logger, task, run_id, run_dir, **recv):
+            recv = yield recv
+            recv["container"].runtime_values["memory_reservation"] = 424242
+            recv = yield recv
+            yield recv
+
+        LockContainer.run_count = 0
+        LockContainer.fail_until = 1
+        outputs = self._run_with_container(
+            LockContainer,
+            """version development
+            task with_lock {
+                command <<< echo hi >>>
+                output { String out = "done" }
+                requirements { max_retries: 1 }
+            }
+            """,
+            plugins=[my_plugin],
+        )
+        self.assertEqual(outputs, {"out": "done"})
+        self.assertEqual(LockContainer.run_count, 2)
+        container = LockContainer.last_instance
+        self.assertIsNotNone(container)
+        self.assertEqual(container.runtime_values_at_run[0]["memory_reservation"], 424242)
+        self.assertEqual(container.runtime_values_at_run[1]["memory_reservation"], 424242)
+
+    def test_plugin_added_entries_persist_on_retry(self):
+        # entries a plugin adds to runtime_values -- here one holding a
+        # lock, alongside a plain value edit -- are attempt-invariant, so
+        # they're reapplied after the retry refresh: the retry's values
+        # contain both, the added entry as the very same object (the patch
+        # holds a reference; nothing copies or walks it)
+        def my_plugin(cfg, logger, task, run_id, run_dir, **recv):
+            recv = yield recv
+            recv["container"].runtime_values["opaque_new"] = {
+                "lock": threading.Lock(),
+                "state": [],
+            }
+            recv["container"].runtime_values["memory_reservation"] = 424242
+            recv = yield recv
+            yield recv
+
+        self.AttemptRecordingContainer.fail_until = 1
+        outputs = self._run_task(
+            """version development
+            task opaque_added {
+                command <<< echo hi >>>
+                output { String out = "done" }
+                requirements { max_retries: 1 }
+            }
+            """,
+            plugins=[my_plugin],
+        )
+        self.assertEqual(outputs, {"out": "done"})
+        container = self.AttemptRecordingContainer.last_instance
+        self.assertIsNotNone(container)
+        self.assertIn("opaque_new", container.runtime_values_at_run[0])
+        self.assertIs(
+            container.runtime_values_at_run[1]["opaque_new"],
+            container.runtime_values_at_run[0]["opaque_new"],
+        )
+        self.assertEqual(container.runtime_values_at_run[0]["memory_reservation"], 424242)
+        self.assertEqual(container.runtime_values_at_run[1]["memory_reservation"], 424242)
+
+    def test_plugin_added_exotic_entries_persist_on_retry(self):
+        # entries that merely *look* like plain data: a list subclass
+        # (which could override copying/equality), a cyclic list, and an
+        # over-deep tree. The edit detection compares only top-level names
+        # and values, so it detects these by name without walking them --
+        # no crash, no hang -- and the patch reapplies them on the retry
+        # by reference, again without walking them.
+        class ListSubclass(list):
+            pass
+
+        def my_plugin(cfg, logger, task, run_id, run_dir, **recv):
+            recv = yield recv
+            cyclic = []
+            cyclic.append(cyclic)
+            deep = current = []
+            for _ in range(200):
+                nxt = []
+                current.append(nxt)
+                current = nxt
+            recv["container"].runtime_values["subclassed"] = ListSubclass([1, 2, 3])
+            recv["container"].runtime_values["cyclic"] = cyclic
+            recv["container"].runtime_values["deep"] = deep
+            recv["container"].runtime_values["memory_reservation"] = 424242
+            recv = yield recv
+            yield recv
+
+        self.AttemptRecordingContainer.fail_until = 1
+        outputs = self._run_task(
+            """version development
+            task exotic {
+                command <<< echo hi >>>
+                output { String out = "done" }
+                requirements { max_retries: 1 }
+            }
+            """,
+            plugins=[my_plugin],
+        )
+        self.assertEqual(outputs, {"out": "done"})
+        container = self.AttemptRecordingContainer.last_instance
+        self.assertIsNotNone(container)
+        for key in ("subclassed", "cyclic", "deep"):
+            self.assertIn(key, container.runtime_values_at_run[0])
+            self.assertIs(
+                container.runtime_values_at_run[1][key],
+                container.runtime_values_at_run[0][key],
+            )
+        self.assertEqual(container.runtime_values_at_run[0]["memory_reservation"], 424242)
+        self.assertEqual(container.runtime_values_at_run[1]["memory_reservation"], 424242)
+
+    def test_plugin_replaced_entry_with_hostile_equality_detected(self):
+        # the edit detection compares non-scalar values by identity, never
+        # invoking their own equality: a plugin replacing an existing entry
+        # with an object whose __eq__ raises is detected as a rebinding,
+        # the run proceeds, and the replacement persists on the retry
+        class HostileEq:
+            def __eq__(self, other):
+                raise AssertionError("a value's own equality must not be invoked")
+
+        def my_plugin(cfg, logger, task, run_id, run_dir, **recv):
+            recv = yield recv
+            recv["container"].runtime_values["first_attempt_only"] = HostileEq()
+            recv = yield recv
+            yield recv
+
+        self.AttemptRecordingContainer.fail_until = 1
+        outputs = self._run_task(
+            """version development
+            task hostile {
+                command <<< echo hi >>>
+                output { String out = "done" }
+                requirements { max_retries: 1 }
+            }
+            """,
+            plugins=[my_plugin],
+        )
+        self.assertEqual(outputs, {"out": "done"})
+        self.assertEqual(self.AttemptRecordingContainer.run_count, 2)
+        container = self.AttemptRecordingContainer.last_instance
+        self.assertIsNotNone(container)
+        self.assertIsInstance(
+            container.runtime_values_at_run[0]["first_attempt_only"], HostileEq
+        )
+        self.assertIs(
+            container.runtime_values_at_run[1]["first_attempt_only"],
+            container.runtime_values_at_run[0]["first_attempt_only"],
+        )
+
+    def test_plugin_replaced_opaque_entry_with_raising_metaclass_equality(self):
+        # the edit detection must not invoke equality even to classify a
+        # value by type (a tuple-membership check would): an existing
+        # entry holding an opaque value whose metaclass __eq__ raises,
+        # replaced by the plugin, is detected as a rebinding, the run
+        # proceeds, and the replacement persists on the retry
+        class RaisingEqMeta(type):
+            __hash__ = type.__hash__
+
+            def __eq__(cls, other):
+                raise AssertionError("metaclass equality must not be invoked")
+
+        class OpaqueValue(metaclass=RaisingEqMeta):
+            pass
+
+        orig_process_runtime = self.AttemptRecordingContainer.process_runtime
+
+        def planting_process_runtime(self, logger, runtime_eval):
+            orig_process_runtime(self, logger, runtime_eval)
+            self.runtime_values.setdefault("opaque_entry", OpaqueValue())
+
+        self.AttemptRecordingContainer.process_runtime = planting_process_runtime
+        self.addCleanup(
+            setattr,
+            self.AttemptRecordingContainer,
+            "process_runtime",
+            orig_process_runtime,
+        )
+
+        def my_plugin(cfg, logger, task, run_id, run_dir, **recv):
+            recv = yield recv
+            recv["container"].runtime_values["opaque_entry"] = "replaced"
+            recv = yield recv
+            yield recv
+
+        self.AttemptRecordingContainer.fail_until = 1
+        outputs = self._run_task(
+            """version development
+            task opaque {
+                command <<< echo hi >>>
+                output { String out = "done" }
+                requirements { max_retries: 1 }
+            }
+            """,
+            plugins=[my_plugin],
+        )
+        self.assertEqual(outputs, {"out": "done"})
+        self.assertEqual(self.AttemptRecordingContainer.run_count, 2)
+        container = self.AttemptRecordingContainer.last_instance
+        self.assertIsNotNone(container)
+        self.assertEqual(container.runtime_values_at_run[0]["opaque_entry"], "replaced")
+        self.assertEqual(container.runtime_values_at_run[1]["opaque_entry"], "replaced")
+
+    def test_plugin_added_large_entries_persist_on_retry(self):
+        # a shared (DAG-shaped) entry: 21 small lists whose expanded tree
+        # has ~2**20 leaves, plus a wide list entry. The edit detection is
+        # by top-level name only, so it never enumerates the entries; the
+        # patch likewise reapplies them by reference on the retry.
+        def my_plugin(cfg, logger, task, run_id, run_dir, **recv):
+            recv = yield recv
+            shared = ["leaf"]
+            for _ in range(20):
+                shared = [shared, shared]
+            recv["container"].runtime_values["dag"] = shared
+            recv["container"].runtime_values["wide"] = list(range(20_000))
+            recv["container"].runtime_values["memory_reservation"] = 424242
+            recv = yield recv
+            yield recv
+
+        self.AttemptRecordingContainer.fail_until = 1
+        outputs = self._run_task(
+            """version development
+            task dagged {
+                command <<< echo hi >>>
+                output { String out = "done" }
+                requirements { max_retries: 1 }
+            }
+            """,
+            plugins=[my_plugin],
+        )
+        self.assertEqual(outputs, {"out": "done"})
+        container = self.AttemptRecordingContainer.last_instance
+        self.assertIsNotNone(container)
+        for key in ("dag", "wide"):
+            self.assertIn(key, container.runtime_values_at_run[0])
+            self.assertIs(
+                container.runtime_values_at_run[1][key],
+                container.runtime_values_at_run[0][key],
+            )
+        self.assertEqual(container.runtime_values_at_run[0]["memory_reservation"], 424242)
+        self.assertEqual(container.runtime_values_at_run[1]["memory_reservation"], 424242)
+
+    def test_backend_opaque_value_fresh_per_attempt(self):
+        # a backend keeping an identity-compared token in runtime_values:
+        # each attempt keeps its own token (set by its process_runtime);
+        # the retry machinery must not mistake the untouched token for a
+        # plugin edit, nor substitute a stale copy of it (the patch covers
+        # only the entries the plugin actually edited). Checked with a
+        # plugin present (so edit detection runs) and with no plugin at all
+        # (detection skipped); the plugin's own edit persists on the retry.
+        class TokenContainer(self.AttemptRecordingContainer):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.tokens = []
+
+            def process_runtime(self, logger, runtime_eval):
+                super().process_runtime(logger, runtime_eval)
+                token = object()
+                self.tokens.append(token)
+                self.runtime_values["backend_token"] = token
+
+        def editing_plugin(cfg, logger, task, run_id, run_dir, **recv):
+            recv = yield recv
+            recv["container"].runtime_values["memory_reservation"] = 424242
+            recv = yield recv
+            yield recv
+
+        wdl = """version development
+        task tokenized {
+            command <<< echo hi >>>
+            output { String out = "done" }
+            requirements { max_retries: 1 }
+        }
+        """
+        for plugins in (None, [editing_plugin]):
+            TokenContainer.run_count = 0
+            TokenContainer.fail_until = 1
+            TokenContainer.last_instance = None
+            outputs = self._run_with_container(TokenContainer, wdl, plugins=plugins)
+            self.assertEqual(outputs, {"out": "done"})
+            self.assertEqual(TokenContainer.run_count, 2)
+            container = TokenContainer.last_instance
+            self.assertIsNotNone(container)
+            self.assertEqual(len(container.tokens), 2)
+            for i, rv in enumerate(container.runtime_values_at_run):
+                self.assertIs(rv["backend_token"], container.tokens[i])
+            if plugins:
+                # the plugin's added entry persists on the retry, while the
+                # backend's untouched token (the same object before and
+                # after the plugin stage, so not an edit) stays the fresh
+                # per-attempt one asserted just above
+                self.assertEqual(
+                    container.runtime_values_at_run[0]["memory_reservation"], 424242
+                )
+                self.assertEqual(
+                    container.runtime_values_at_run[1]["memory_reservation"], 424242
+                )
+
+    def test_plugin_edit_persists_backend_mutation_does_not_leak(self):
+        # the plugin's first-attempt env replacement is reapplied after
+        # each retry refresh, so every attempt runs with it. The backend's
+        # own scratch entry -- replanted by its process_runtime on each
+        # attempt and never touched by the plugin -- is rebuilt fresh, so
+        # the in-place mutation it makes during one attempt doesn't leak
+        # into the next.
+        class MutatingContainer(self.AttemptRecordingContainer):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.env_at_run = []
+                self.scratch_at_run = []
+
+            def process_runtime(self, logger, runtime_eval):
+                super().process_runtime(logger, runtime_eval)
+                self.runtime_values["backend_scratch"] = {}
+
+            def _run(self, logger, terminating, command):
+                ans = super()._run(logger, terminating, command)
+                self.env_at_run.append(copy.deepcopy(self.runtime_values.get("env")))
+                self.scratch_at_run.append(
+                    copy.deepcopy(self.runtime_values.get("backend_scratch"))
+                )
+                self.runtime_values["backend_scratch"]["BACKEND_MUTATION"] = "x"
+                return ans
+
+        def my_plugin(cfg, logger, task, run_id, run_dir, **recv):
+            recv = yield recv
+            recv["container"].runtime_values["env"] = {"PLUGIN": "1"}
+            recv = yield recv
+            yield recv
+
+        MutatingContainer.run_count = 0
+        MutatingContainer.fail_until = 2
+        outputs = self._run_with_container(
+            MutatingContainer,
+            """version development
+            task mutated {
+                command <<< echo hi >>>
+                output { String out = "done" }
+                requirements { max_retries: 2 }
+            }
+            """,
+            plugins=[my_plugin],
+        )
+        self.assertEqual(outputs, {"out": "done"})
+        self.assertEqual(MutatingContainer.run_count, 3)
+        container = MutatingContainer.last_instance
+        self.assertIsNotNone(container)
+        self.assertEqual(container.env_at_run, [{"PLUGIN": "1"}] * 3)
+        self.assertEqual(container.scratch_at_run, [{}] * 3)
+
+    def test_backend_builder_placeholder_attempt(self):
+        # the struct builder contract allows a backend to supply the task
+        # runtime info struct with a placeholder attempt, relying on the
+        # runner to set the counter; preparation does so, so the command
+        # still observes each attempt's own counter on retries
+        class PlaceholderAttemptContainer(self.AttemptRecordingContainer):
+            def build_task_runtime_info_struct(self, logger, run_id, task):
+                super().build_task_runtime_info_struct(logger, run_id, task)
+                self.update_task_runtime_info_struct(attempt=WDL.Value.Int(0))
+
+        PlaceholderAttemptContainer.run_count = 0
+        PlaceholderAttemptContainer.fail_until = 1
+        outputs = self._run_with_container(
+            PlaceholderAttemptContainer,
+            """version development
+            task placeholder {
+                command <<<
+                    echo ~{task.attempt}
+                >>>
+                output { String out = "done" }
+                requirements { max_retries: 1 }
+            }
+            """,
+        )
+        self.assertEqual(outputs, {"out": "done"})
+        container = PlaceholderAttemptContainer.last_instance
+        self.assertIsNotNone(container)
+        self.assertEqual(
+            [c.split() for c in container.commands_at_run], [["echo", "0"], ["echo", "1"]]
+        )
+
+    def test_hint_override_suppresses_failing_expression_on_retry(self):
+        # a hint override replaces the hint's expression on every attempt,
+        # including the retry refresh: this expression would fail on
+        # attempt >= 1, but it's never evaluated
+        self.AttemptRecordingContainer.fail_until = 1
+        outputs = self._run_task(
+            """version development
+            task hinted_retry {
+                command <<< echo hi >>>
+                output { String out = "done" }
+                requirements { max_retries: 1 }
+                hints {
+                    risky: 10 / (1 - task.attempt)
+                }
+            }
+            """,
+            inputs_json={"hinted_retry.hints.risky": 5},
+        )
+        self.assertEqual(outputs, {"out": "done"})
+        self.assertEqual(self.AttemptRecordingContainer.run_count, 2)
+        container = self.AttemptRecordingContainer.last_instance
+        self.assertIsNotNone(container)
+        hints_evals = [d for kind, d in container.events if kind == "hints"]
+        self.assertEqual([d["risky"] for d in hints_evals], [WDL.Value.Int(5), WDL.Value.Int(5)])
+
+    def test_per_attempt_hooks_wdl12(self):
+        self.AttemptRecordingContainer.fail_until = 1
+        outputs = self._run_task(
+            """version 1.2
+            task retrying12 {
+                command <<< echo hi >>>
+                output { String out = "done" }
+                requirements {
+                    max_retries: 1
+                }
+                hints {
+                    max_cpu: 4
+                }
+            }
+            """
+        )
+        self.assertEqual(outputs, {"out": "done"})
+        container = self.AttemptRecordingContainer.last_instance
+        self.assertIsNotNone(container)
+        self.assertEqual(
+            [kind for kind, _ in container.events],
+            ["runtime", "hints", "runtime", "hints"],
+        )
+        self.assertEqual(
+            [d for kind, d in container.events if kind == "hints"],
+            [{"max_cpu": WDL.Value.Int(4)}] * 2,
+        )
+        self.assertEqual(container.struct_at_run, [(0, None), (1, None)])
+
+    class PreSuperContainer(AttemptRecordingContainer):
+        def process_runtime(self, logger, runtime_eval):
+            # an entry written before invoking the base version must survive
+            # it: the runner clears runtime_values before dispatching each
+            # attempt, not inside the base version
+            self.runtime_values["pre_super"] = "kept"
+            super().process_runtime(logger, runtime_eval)
+
+    def test_process_runtime_pre_super_values_survive(self):
+        WDL.runtime.task_container._backends["pre_super_test"] = self.PreSuperContainer
+        self.addCleanup(WDL.runtime.task_container._backends.pop, "pre_super_test", None)
+        self.PreSuperContainer.last_instance = None
+        self.PreSuperContainer.run_count = 0
+        self.PreSuperContainer.fail_until = 1
+        cfg = WDL.runtime.config.Loader(self._logger, [])
+        cfg.override({"scheduler": {"container_backend": "pre_super_test"}})
+        doc = WDL.parse_document(
+            """version development
+            task retrying {
+                command <<< echo hi >>>
+                output { String out = "done" }
+                requirements { max_retries: 1 }
+            }
+            """
+        )
+        doc.typecheck()
+        task = doc.tasks[0]
+        inputs = WDL.values_from_json(
+            {}, task.available_inputs, task.required_inputs, namespace=task.name
+        )
+        WDL.runtime.run_local_task(cfg, task, inputs, run_dir=self._dir, logger_prefix=[self.id()])
+        container = self.PreSuperContainer.last_instance
+        self.assertIsNotNone(container)
+        self.assertEqual(self.PreSuperContainer.run_count, 2)
+        self.assertEqual(
+            [d.get("pre_super") for d in container.runtime_values_at_run],
+            ["kept", "kept"],
+        )
 
 
 class TestHintsEval(unittest.TestCase):
@@ -2368,12 +3727,13 @@ class TestHintsEval(unittest.TestCase):
         # Object-valued overrides are likewise rejected while parsing,
         # under the general rule against JSON objects in override values,
         # whatever key they address. Overrides of keys declared with
-        # hints/input/output blocks can therefore reach hints evaluation
-        # only with a scalar value; they're rejected there, again citing
-        # chanzuckerberg/miniwdl#967 (for workflow runs, once at workflow
-        # startup instead -- see TestProcessHints). The same validation also guards overrides
-        # supplied programmatically as Values, bypassing launch-input
-        # parsing (see test_eval_dotted_override_raw_bindings).
+        # hints/input/output blocks can therefore reach the runner only
+        # with a scalar value; they're rejected by its override-name
+        # validation, again citing chanzuckerberg/miniwdl#967 (for workflow
+        # runs, at workflow startup -- see TestProcessHints). The same
+        # validation also guards overrides supplied programmatically as
+        # Values, bypassing launch-input parsing (see
+        # test_eval_dotted_override_raw_bindings).
         _, task, wf, stdlib = self._fixture()
         base_json = {
             "wf.p": {"name": "Joe", "cv": "data/cv.pdf"},
@@ -2402,14 +3762,17 @@ class TestHintsEval(unittest.TestCase):
                 self._call_env(task, wf, stdlib, inputs_json)
             self.assertIn("aren't yet supported", str(ctx.exception), msg=str(bad))
         # a scalar JSON override of a block-declared key parses into a
-        # binding, and is rejected when the hints are evaluated -- for both
-        # block kinds (a hints {} block, and an input {} block)
+        # binding, and is rejected by the override-name validation the
+        # runner applies to the call inputs -- for both block kinds (a
+        # hints {} block, and an input {} block)
         for key in ("wf.analyze.hints.aws", "wf.analyze.hints.inputs"):
             inputs_json = dict(base_json)
             inputs_json[key] = "x"
             call_inputs, env = self._call_env(task, wf, stdlib, inputs_json)
             with self.assertRaises(WDL.Error.InputError, msg=key) as ctx:
-                self._eval(task, call_inputs, env, stdlib)
+                _validate_hint_override_names(
+                    task.hints, [b.name for b in call_inputs.enter_namespace("hints")]
+                )
             self.assertIn("chanzuckerberg/miniwdl#967", str(ctx.exception), msg=key)
 
     def test_eval_aliases_normalized(self):
@@ -2454,20 +3817,26 @@ class TestHintsEval(unittest.TestCase):
                 "inputs": {"reads": {"localization_optional": True}},
             },
         )
-        # an override given in both spellings is ambiguous
+        # an override given in both spellings is ambiguous; the runner's
+        # override-name validation rejects it
         inputs = inputs.bind("hints.max_memory", Value.String("2 GiB"))
         with self.assertRaises(WDL.Error.InputError):
-            self._eval(task, inputs, Env.Bindings(), stdlib)
+            _validate_hint_override_names(
+                task.hints, [b.name for b in inputs.enter_namespace("hints")]
+            )
 
     def test_eval_dotted_override_raw_bindings(self):
         # inputs built through the Python API (bypassing launch-input
-        # parsing) can carry a dotted hint override name; it's rejected when
-        # the hints are evaluated, just as launch-input parsing rejects it
+        # parsing) can carry a dotted hint override name; the override-name
+        # validation the runner applies on receipt rejects it, just as
+        # launch-input parsing does
         _, task, _, stdlib = self._fixture()
         inputs: Env.Bindings[Value.Base] = Env.Bindings()
         inputs = inputs.bind("hints.aws.instance_type", Value.String("p5.24xlarge"))
         with self.assertRaises(WDL.Error.InputError) as ctx:
-            self._eval(task, inputs, Env.Bindings(), stdlib)
+            _validate_hint_override_names(
+                task.hints, [b.name for b in inputs.enter_namespace("hints")]
+            )
         self.assertIn("chanzuckerberg/miniwdl#967", str(ctx.exception))
 
     def test_eval_override_supersedes_without_evaluating(self):

@@ -13,6 +13,8 @@ from collections.abc import Awaitable, Callable
 
 from typing import Any
 
+import regex
+
 # NOTE: submodule import order is load-bearing for this package's circular imports
 # (importing _parser early triggers Tree to fully initialize before _parser's own
 # module-level annotations are evaluated); do not sort.
@@ -324,6 +326,21 @@ def values_from_json(
     return ans
 
 
+def _validate_override_name(namespace: str, name: str) -> None:
+    # Override names stand in for keys of the requirements/runtime/hints
+    # section, which the grammar constrains to CNAME
+    # (/[a-zA-Z][a-zA-Z0-9_]*/, see WDL._grammar); require the same of names
+    # supplied through launch inputs or the Python API. Among other
+    # meaningless names, this excludes "_message", which would collide with
+    # the structured-logging constructor when the assembled runtime/hint
+    # values are logged by ** expansion.
+    if not regex.fullmatch("[a-zA-Z][a-zA-Z0-9_]*", name):
+        raise Error.InputError(
+            f"invalid {namespace} override name '{name}': override names must be"
+            " identifiers (a letter, followed by letters, digits, and underscores)"
+        )
+
+
 def _reject_dotted_hint_override(name: str) -> None:
     # The WDL specification doesn't settle how an override of a value within a
     # hint combines with the declared hint, so miniwdl doesn't commit to a
@@ -353,8 +370,10 @@ def _find_override_namespace(
             and len(key_parts) > idx + 1
             and placeholder_exists(".".join(key_parts[:idx] + ["_" + override]))
         ):
+            name = ".".join(key_parts[idx + 1 :])
             if override == "hints":
-                _reject_dotted_hint_override(".".join(key_parts[idx + 1 :]))
+                _reject_dotted_hint_override(name)
+            _validate_override_name(override, name)
             return (override, idx)
     return None
 

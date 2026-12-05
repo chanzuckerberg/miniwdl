@@ -20,9 +20,11 @@ from .._util import StructuredLogMessage as _
 from .._util import (
     TailLogger,
     TerminationSignalFlag,
+    WDLVersion,
     parse_byte_size,
     path_really_within,
     rmtree_atomic,
+    wdl_version_geq,
 )
 from . import _statusbar, config
 from .error import CommandFailed, OutputError, Terminated
@@ -109,13 +111,16 @@ class TaskContainer(ABC):
     Evaluted task runtime{} section, to be populated by process_runtime(). Typically the
     TaskContainer backend needs to honor cpu, memory_limit, memory_reservation, docker, env.
     Retry logic (maxRetries, preemptible) is handled externally.
+    process_runtime() is called before each task attempt and rebuilds this dict on
+    each call.
     """
 
     hints_values: dict[str, Value.Base]
     """
-    Evaluated task hints{} section, to be populated by process_hints(). Unlike
-    runtime_values, hints are advisory: the WDL specification provides that an execution
-    engine may ignore any hint for any reason, so a backend need not honor any of them.
+    Evaluated task hints{} section, to be populated by process_hints() (which replaces
+    it on each call, once per task attempt). Unlike runtime_values, hints are advisory:
+    the WDL specification provides that an execution engine may ignore any hint for any
+    reason, so a backend need not honor any of them.
     """
 
     task_runtime_info_struct: Value.Struct | None
@@ -124,6 +129,15 @@ class TaskContainer(ABC):
     The core task runner invokes build_task_runtime_info_struct() to initialize it from task
     metadata and effective runtime_values.
     The core task runner replaces it with checked copies when attempt/return_code become known.
+    """
+
+    previous_attempt_snapshot: Value.Struct | None
+    """
+    WDL 1.3: snapshot of the previous attempt's computed requirements, as a
+    ``task.previous`` struct value, captured by snapshot_task_previous() when an
+    attempt fails and a retry is to be scheduled; None before the first attempt
+    completes. build_task_runtime_info_struct() exposes it as the struct's
+    ``previous`` member.
     """
 
     stderr_callback: Callable[[str], None] | None
@@ -154,6 +168,7 @@ class TaskContainer(ABC):
         self.runtime_values = {}
         self.hints_values = {}
         self.task_runtime_info_struct = None
+        self.previous_attempt_snapshot = None
         self.failure_info = None
         self.last_exit_code = None
         os.makedirs(self.host_work_dir())
@@ -222,8 +237,13 @@ class TaskContainer(ABC):
         self.runtime_values with validated/postprocessed values that will be needed to configure
         the container properly.
 
-        Subclasses may override this to process custom runtime entries (before or after invoking
-        this base version).
+        The core task runner calls this before each task attempt, with the expressions
+        re-evaluated for that attempt; the runner clears self.runtime_values just
+        before each call, so values from a previous attempt don't carry over.
+        Subclasses may override this to process custom runtime entries (before or
+        after invoking this base version) -- entries a subclass writes into
+        self.runtime_values before invoking this base version are kept -- and must
+        likewise (re)populate everything they need on each call.
         """
 
         ans = self.runtime_values
@@ -327,19 +347,17 @@ class TaskContainer(ABC):
         """
         Store evaluated task hints{} in self.hints_values for optional backend use.
 
-        PROVISIONAL: this interface may change, together with process_runtime(), as
-        the handling of requirements and hints evolves; see miniwdl issues #959
-        (value shapes) and #960 (per-attempt evaluation for WDL 1.3).
-
         The core task runner evaluates hints{} expressions and input JSON overrides
-        using WDL.runtime.task._eval_task_hints() and calls this method on each task
-        run, passing an empty dict when there are no declared hints or overrides.
-        This base version stores and logs the values at debug level without acting
-        on them; hints are advisory and an execution engine may ignore any hint for
-        any reason.
+        using WDL.runtime.task._eval_task_hints() and calls this method before each
+        task attempt, after process_runtime() for the attempt, passing an empty dict
+        when there are no declared hints or overrides. Each call replaces
+        self.hints_values with the attempt's fresh values. This base version stores
+        and logs the values at debug level without acting on them; hints are
+        advisory and an execution engine may ignore any hint for any reason.
 
         Subclasses may override this to consume custom hints (before or after invoking
-        this base version). Notes for consumers:
+        this base version); overrides must be safe to call repeatedly, once per
+        attempt. Notes for consumers:
 
         * Keys use the spec's names: the camelCase aliases of reserved hints (e.g.
           maxMemory) are normalized to the snake_case names (max_memory).
@@ -350,11 +368,10 @@ class TaskContainer(ABC):
         * Overrides arrive untyped (they aren't checked against the declared hints'
           types), so coerce and validate values defensively.
         * This is called after runtime_values is populated by process_runtime() (so
-          it may adjust them), but also after the task's input files are downloaded
-          and mounted, so it can't affect their localization (e.g. for
-          localization_optional).
-        * Like process_runtime(), it's called once per task run, before any retries.
-          (WDL 1.3 will require re-evaluating both for each attempt; see #960.)
+          it may adjust them) -- but runtime_values is rebuilt for each attempt, so
+          such adjustments don't carry into later attempts. It's also called after
+          the task's input files are downloaded and mounted, so it can't affect
+          their localization (e.g. for localization_optional).
 
         TODO: compute environments (WDL 1.2 spec, Hints Section > Compute
         Environments): reserved hints in an environment's hints {} block (e.g.
@@ -398,25 +415,36 @@ class TaskContainer(ABC):
         # NOTE: spec says to fall back to requested/default if actual not available; we're using
         # host limits for cpu/memory and None for container when missing.
 
-        task_info = {
-            "name": task.name,
-            "id": run_id,
-            "container": container_value,
-            "cpu": cpu_value,
-            "memory": memory_value,
-            "gpu": [],
-            "fpga": [],
-            "disks": {},
+        assert task_type.members is not None
+        task_info: dict[str, Value.Base] = {
+            "name": Value.String(task.name),
+            "id": Value.String(run_id),
+            "container": (
+                Value.String(container_value) if container_value is not None else Value.Null()
+            ),
+            "cpu": Value.Float(cpu_value),
+            "memory": Value.Int(memory_value),
+            "gpu": Value.Array(Type.String(), []),
+            "fpga": Value.Array(Type.String(), []),
+            "disks": Value.Map((Type.String(), Type.Int()), []),
             # TODO: populate gpu/fpga/disks from actual/requested runtime info when available.
-            "attempt": max(0, self.try_counter - 1),
+            "attempt": Value.Int(max(0, self.try_counter - 1)),
             # NOTE: end_time is always None; spec distinguishes None vs 0 vs positive deadline.
-            "end_time": None,
-            "meta": Expr._meta_value_to_json(task.meta),
-            "parameter_meta": Expr._meta_value_to_json(task.parameter_meta),
+            "end_time": Value.Null(),
+            "meta": Value.from_json(task_type.members["meta"], Expr._meta_value_to_json(task.meta)),
+            "parameter_meta": Value.from_json(
+                task_type.members["parameter_meta"],
+                Expr._meta_value_to_json(task.parameter_meta),
+            ),
         }
-        task_value = Value.from_json(task_type, task_info)
-        assert isinstance(task_value, Value.Struct)
-        self.task_runtime_info_struct = task_value
+        if wdl_version_geq(task.effective_wdl_version, WDLVersion.V1_3):
+            # WDL 1.3: expose the effective max_retries requirement (after
+            # process_runtime() postprocessing and any per-call input overrides),
+            # and the previous attempt's computed requirements (all None on the
+            # first attempt).
+            task_info["max_retries"] = Value.Int(int(self.runtime_values.get("maxRetries", 0)))
+            task_info["previous"] = self.task_previous_struct(task)
+        self.task_runtime_info_struct = Value.Struct(task_type, task_info)
         self.check_task_runtime_info_struct()
 
     def check_task_runtime_info_struct(self) -> None:
@@ -464,6 +492,73 @@ class TaskContainer(ABC):
             extra=set(task_value.extra),
         )
         self.check_task_runtime_info_struct()
+
+    def snapshot_task_previous(self, task: "Tree.Task") -> None:
+        """
+        Save the current attempt's computed requirements for the next attempt's
+        ``task.previous``: the task runtime info struct as built during this
+        attempt's preparation -- the requested values after evaluation,
+        postprocessing (e.g. clamping to host limits), and per-call input
+        overrides -- projected onto the ``task.previous`` member type.
+        Backend-hook and plugin edits to runtime_values after the struct is
+        built are not reflected.
+        """
+        assert self.task_runtime_info_struct is not None
+        previous_type = task.task_previous_struct_type()
+        assert previous_type.members is not None
+        current = self.task_runtime_info_struct.value
+        # index the source members directly: if the full struct ever lacks
+        # one, that's schema drift and should fail here, not silently
+        # produce a None member
+        self.previous_attempt_snapshot = Value.Struct(
+            previous_type,
+            {
+                name: current[name].coerce(member_type)
+                for name, member_type in previous_type.members.items()
+            },
+        )
+
+    def task_previous_struct(self, task: "Tree.Task") -> Value.Struct:
+        """
+        The ``task.previous`` value for the current attempt: the snapshot of the
+        previous attempt's computed requirements, or -- on the first attempt --
+        a struct with every member None (per the WDL 1.3 specification).
+        """
+        if self.previous_attempt_snapshot is not None:
+            return self.previous_attempt_snapshot
+        return Value.Struct(task.task_previous_struct_type(), {})
+
+    def task_runtime_info_subset_struct(
+        self,
+        run_id: str,
+        task: "Tree.Task",
+        attempt: int,
+    ) -> Value.Struct:
+        """
+        Build the limited pre-evaluation ``task`` struct value (WDL 1.3) to bind while
+        evaluating requirements/hints/runtime expressions for the given attempt: only
+        the members the specification allows in pre-evaluation contexts, with
+        ``previous`` reflecting the previous attempt's snapshot (all None on the
+        first attempt).
+        """
+        subset_type = task.task_runtime_info_struct_type(pre_evaluation=True)
+        assert subset_type.members is not None
+        return Value.Struct(
+            subset_type,
+            {
+                "name": Value.String(task.name),
+                "id": Value.String(run_id),
+                "attempt": Value.Int(attempt),
+                "previous": self.task_previous_struct(task),
+                "meta": Value.from_json(
+                    subset_type.members["meta"], Expr._meta_value_to_json(task.meta)
+                ),
+                "parameter_meta": Value.from_json(
+                    subset_type.members["parameter_meta"],
+                    Expr._meta_value_to_json(task.parameter_meta),
+                ),
+            },
+        )
 
     def run(self, logger: logging.Logger, command: str) -> None:
         """

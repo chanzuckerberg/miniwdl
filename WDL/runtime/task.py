@@ -28,6 +28,7 @@ from .. import (
     _find_override_namespace,
     _reject_dotted_hint_override,
     _util,
+    _validate_override_name,
 )
 from .._util import (
     LoggingFileHandler,
@@ -148,13 +149,14 @@ def run_local_task(  # type: ignore[return]
         cleanup.enter_context(_statusbar.task_slotted())
         maybe_container = None
         try:
-            # reject invalid hint overrides up front, before the call cache
-            # lookup, so a cache hit cannot bypass the rejection (workflow
-            # runs validate them at startup likewise); _eval_task_hints
-            # repeats the check on the localized inputs it receives
+            # reject invalid hint/runtime overrides up front, before the
+            # call cache lookup, so a cache hit cannot bypass the rejection
+            # (workflow runs validate them at startup likewise); inputs the
+            # plugins substitute below are validated again on receipt
             _validate_hint_override_names(
                 task.hints, [b.name for b in inputs.enter_namespace("hints")]
             )
+            _validate_runtime_override_names(inputs)
             cache_inputs = _without_hint_overrides(task.available_inputs, inputs)
             cache_key = call_cache_key(task.name, task.digest, cache_inputs)
             cached = cache.get(cache_key, cache_inputs, task.effective_outputs)
@@ -185,6 +187,9 @@ def run_local_task(  # type: ignore[return]
                 # cached downstream inputs
                 return (run_dir, cached)
             # start plugin coroutines and process inputs through them
+            task_plugin_cors = [cor2 for _, cor2 in sorted(config.load_plugins(cfg, "task"))] + (
+                _plugins or []
+            )
             with compose_coroutines(
                 [
                     (
@@ -192,15 +197,18 @@ def run_local_task(  # type: ignore[return]
                             cfg, logger, _run_id_stack + [run_id], run_dir, task, **kwargs
                         )
                     )
-                    for cor in (
-                        [cor2 for _, cor2 in sorted(config.load_plugins(cfg, "task"))]
-                        + (_plugins or [])
-                    )
+                    for cor in task_plugin_cors
                 ],
                 {"inputs": inputs},
             ) as plugins:
                 recv = next(plugins)
                 inputs = recv["inputs"]
+                # the plugins may have substituted the inputs; validate the
+                # substitutes' override names as the originals were above
+                _validate_hint_override_names(
+                    task.hints, [b.name for b in inputs.enter_namespace("hints")]
+                )
+                _validate_runtime_override_names(inputs)
 
                 # download input files, if needed
                 posix_inputs = _download_task_input_files(
@@ -227,27 +235,79 @@ def run_local_task(  # type: ignore[return]
                     logger, task, posix_inputs, container, cache_add_paths
                 )
 
-                # evaluate runtime fields
-                stdlib = TaskInputStdLib(
-                    task.effective_wdl_version,
-                    logger,
-                    container,
-                    source_dir=task.source_dir,
-                    cache_add_paths=cache_add_paths,
+                is_wdl13 = wdl_version_geq(task.effective_wdl_version, WDLVersion.V1_3)
+                runtime_env_base = container_env
+                attempt_dependent_runtime_values = _attempt_dependent_runtime_value_names(
+                    task, inputs, is_wdl13
                 )
-                _eval_task_runtime(
-                    cfg, logger, run_id, task, posix_inputs, container, container_env, stdlib
-                )
+                # runtime_values entries edited by the plugins on the first
+                # attempt, for prepare_attempt to reapply on each retry;
+                # _try_task fills this in at the first attempt's plugin stage
+                plugin_runtime_patch: dict[str, Any] = {}
 
-                # evaluate hints{} and hand the values to the container, which
-                # may use or ignore them (see TaskContainer.process_hints)
-                hints_values = _eval_task_hints(task, posix_inputs, container_env, stdlib)
-                container.process_hints(logger, hints_values)
+                def prepare_attempt(
+                    container: "TaskContainer",
+                    attempt: int,
+                ) -> Env.Bindings[Value.Base]:
+                    # (Re)evaluate the requirements/runtime and hints expressions
+                    # for the given attempt and deliver them to the container --
+                    # process_runtime(), then process_hints(), which may use or
+                    # ignore the hints -- then (re)build the task runtime info
+                    # struct from the fresh values, and return the environment
+                    # for evaluating the attempt's command (the task input
+                    # environment with the rebuilt struct bound as `task`).
+                    # In WDL 1.3 the section expressions may use the
+                    # pre-evaluation subset of `task`, reflecting this attempt
+                    # and the previous attempt's computed requirements; it's
+                    # bound into the evaluation environment here, once, for
+                    # both evaluators. The plugins that process the task's
+                    # inputs, command, and outputs process the command and
+                    # container only on the first attempt (see _try_task);
+                    # on a retry, their edits to attempt-invariant runtime
+                    # values are reapplied here from plugin_runtime_patch,
+                    # while attempt-dependent values come from the fresh
+                    # evaluation alone.
+                    stdlib = TaskInputStdLib(
+                        task.effective_wdl_version,
+                        logger,
+                        container,
+                        source_dir=task.source_dir,
+                        cache_add_paths=cache_add_paths,
+                    )
+                    eval_env = runtime_env_base
+                    if is_wdl13:
+                        eval_env = eval_env.bind(
+                            "task",
+                            container.task_runtime_info_subset_struct(run_id, task, attempt),
+                        )
+                    _eval_task_runtime(
+                        cfg, logger, run_id, task, posix_inputs, container, eval_env, stdlib
+                    )
+                    hints_values = _eval_task_hints(task, posix_inputs, eval_env, stdlib)
+                    container.process_hints(logger, hints_values)
+                    # reapply the plugin edits captured on the first attempt
+                    # (empty until then): the refresh above rebuilt
+                    # runtime_values from the re-evaluated expressions alone,
+                    # so restore the edited attempt-invariant entries before
+                    # the task runtime info struct is built from them
+                    for key, value in plugin_runtime_patch.items():
+                        if value is _REMOVED_RUNTIME_VALUE:
+                            container.runtime_values.pop(key, None)
+                        else:
+                            container.runtime_values[key] = value
+                    ans_env = runtime_env_base
+                    if wdl_version_geq(task.effective_wdl_version, WDLVersion.V1_2):
+                        container.build_task_runtime_info_struct(logger, run_id, task)
+                        assert container.task_runtime_info_struct is not None
+                        if container.task_runtime_info_struct.value["attempt"].value != attempt:
+                            # the builder contract allows a backend to supply
+                            # the struct with a placeholder attempt; the runner
+                            # sets the counter for the attempt being prepared
+                            container.update_task_runtime_info_struct(attempt=Value.Int(attempt))
+                        ans_env = ans_env.bind("task", container.task_runtime_info_struct)
+                    return ans_env
 
-                if wdl_version_geq(task.effective_wdl_version, WDLVersion.V1_2):
-                    container.build_task_runtime_info_struct(logger, run_id, task)
-                    assert container.task_runtime_info_struct is not None
-                    container_env = container_env.bind("task", container.task_runtime_info_struct)
+                container_env = prepare_attempt(container, 0)
 
                 # start container & run command (and retry if needed)
                 container = _try_task(
@@ -259,6 +319,10 @@ def run_local_task(  # type: ignore[return]
                     container_env,
                     terminating,
                     cache_add_paths,
+                    prepare_attempt=prepare_attempt,
+                    has_task_plugins=bool(task_plugin_cors),
+                    attempt_dependent_runtime_values=attempt_dependent_runtime_values,
+                    plugin_runtime_patch=plugin_runtime_patch,
                 )
 
                 # bind output declarations to task runtime info with the final return code
@@ -662,7 +726,9 @@ def _eval_task_runtime(
     env: Env.Bindings[Value.Base],
     stdlib: StdLib.Base,
 ) -> None:
-    # evaluate runtime{} expressions (merged with any configured defaults)
+    # evaluate runtime{} expressions (merged with any configured defaults), in
+    # the given environment (the caller binds the pre-evaluation `task` struct
+    # for the attempt, in WDL 1.3)
     runtime_defaults = cfg.get_dict("task_runtime", "defaults")
     if run_id.startswith("download-"):
         runtime_defaults.update(cfg.get_dict("task_runtime", "download_defaults"))
@@ -685,7 +751,11 @@ def _eval_task_runtime(
         runtime_values["maxRetries"] = runtime_values.pop("max_retries")
     logger.debug(_("runtime values", **{key: str(v) for key, v in runtime_values.items()}))
 
-    # have container implementation validate & postprocess into container.runtime_values
+    # have container implementation validate & postprocess into container.runtime_values;
+    # clear it here, before dispatch, so each attempt rebuilds it from scratch while
+    # still keeping anything the implementation populates before invoking the base
+    # process_runtime()
+    container.runtime_values = {}
     container.process_runtime(logger, runtime_values)
 
     if container.runtime_values:
@@ -782,13 +852,25 @@ def _without_hint_overrides(
     return inputs.filter(lambda b: not is_hint_override(b))
 
 
+def _validate_runtime_override_names(inputs: Env.Bindings[Value.Base]) -> None:
+    # Validate launch-input runtime/requirements override names arriving as
+    # raw bindings (the Python-API path, bypassing launch-input parsing):
+    # each name must be an identifier, as a source-declared key must be (see
+    # WDL._validate_override_name, applied during launch-input parsing).
+    for namespace in ("runtime", "requirements"):
+        for b in inputs.enter_namespace(namespace):
+            _validate_override_name(namespace, b.name)
+
+
 def _validate_hint_override_names(
     task_hints: dict[str, Tree.HintValue], override_names: Iterable[str]
 ) -> None:
     # Every route to task execution validates hint override names here
-    # (workflow startup, the pre-cache check in run_local_task, and
-    # _eval_task_hints) -- including bindings built through the Python
-    # API, which bypass launch-input parsing.
+    # (workflow startup, and in run_local_task both before the call cache
+    # lookup and on plugin-substituted inputs) -- including bindings built
+    # through the Python API, which bypass launch-input parsing. Each name
+    # must be an identifier addressing a top-level hint key, and it may not
+    # target a key declared with a hints{...}/input{...}/output{...} block.
     seen: dict[str, str] = {}
     for name in override_names:
         _reject_dotted_hint_override(name)
@@ -798,6 +880,7 @@ def _validate_hint_override_names(
                 f"hint overrides '{seen[canonical]}' and '{name}' name the same hint;"
                 " supply only one"
             )
+        _validate_override_name("hints", name)
         seen[canonical] = name
         declared = task_hints.get(name)
         if isinstance(declared, (Tree.HintsObject, Tree.IOHints)):
@@ -820,15 +903,17 @@ def _eval_task_hints(
     :meth:`WDL.runtime.task_container.TaskContainer.process_hints`.
 
     Like :func:`_eval_task_runtime`, evaluate hint expressions in the task input
-    environment ``env``. Overrides in the ``hints`` namespace of
+    environment ``env`` (the caller binds the pre-evaluation ``task`` struct for
+    the attempt, in WDL 1.3). Overrides in the ``hints`` namespace of
     ``inputs`` replace top-level keys without evaluating superseded expressions.
-    They may also supply hint keys the task doesn't declare.
-    Nested ``hints{...}`` objects and ``input{...}``/``output{...}`` blocks evaluate
-    to :class:`WDL.Value.Struct` of :class:`WDL.Type.Object`. As with
-    ``requirements{}``, an evaluation error propagates (failing the task).
+    They may also supply hint keys the task doesn't declare; their values are
+    scalars or arrays (structured override values are rejected). Nested
+    ``hints{...}`` objects and ``input{...}``/``output{...}`` blocks declared in
+    the source evaluate to :class:`WDL.Value.Struct` of :class:`WDL.Type.Object`.
+    As with ``requirements{}``, an evaluation error propagates (failing the
+    task); overriding a hint avoids evaluating its expression.
     """
     hint_bindings = list(inputs.enter_namespace("hints"))
-    _validate_hint_override_names(task.hints, [b.name for b in hint_bindings])
     # reserved hints' camelCase aliases are normalized (in declared hints and
     # overrides alike), so an override given as maxMemory supersedes a declared
     # max_memory, and consumers need check only one name
@@ -844,6 +929,82 @@ def _eval_task_hints(
     return ans
 
 
+def _edited_runtime_value_names(before: dict[str, Any], after: dict[str, Any]) -> set[str]:
+    """
+    Names of top-level entries added to, removed from, or changed in a
+    runtime_values dict between two shallow snapshots of it (e.g. around
+    _try_task's consultation of the plugins that process the task's inputs,
+    command, and outputs). Scalars compare by value and any other value by
+    identity, so a rebinding counts as a change, an in-place edit to a
+    nested value goes undetected, and no non-scalar value's own equality
+    -- which might recurse or raise -- is ever invoked.
+    """
+    ans = set(before.keys() ^ after.keys())
+    for key in before.keys() & after.keys():
+        b, a = before[key], after[key]
+        if b is a:
+            continue
+        b_type = type(b)
+        # identity checks only: even classifying a value by its type must
+        # not invoke equality, which a custom metaclass could override
+        if (b_type is bool or b_type is int or b_type is float or b_type is str) and type(
+            a
+        ) is b_type:
+            if b != a:
+                ans.add(key)
+        else:
+            ans.add(key)
+    return ans
+
+
+# runtime_values entries that the base process_runtime() derives from a
+# requirements/runtime section entry of another name (likewise counting the
+# renames _eval_task_runtime applies to the evaluated values); a runtime_values
+# entry produced by any other section entry keeps the entry's name
+_RUNTIME_VALUE_DERIVED_NAMES: dict[str, tuple[str, ...]] = {
+    "memory": ("memory_reservation", "memory_limit"),
+    "container": ("docker",),
+    "max_retries": ("maxRetries",),
+    "return_codes": ("returnCodes",),
+}
+
+
+def _runtime_value_names_from_source(key: str) -> set[str]:
+    # the runtime_values entries a requirements/runtime section entry can produce
+    return {key, *_RUNTIME_VALUE_DERIVED_NAMES.get(key, ())}
+
+
+def _attempt_dependent_runtime_value_names(
+    task: Tree.Task, inputs: Env.Bindings[Value.Base], wdl13: bool
+) -> set[str]:
+    """
+    Names of container.runtime_values entries whose producing requirements/
+    runtime expression references the attempt context (a retry-varying `task`
+    member), so the entries are re-evaluated for each attempt. A section entry
+    superseded by a launch-input override isn't attempt-dependent: the override
+    value, not the expression, produces its entries, identically on every
+    attempt. Only the section expressions themselves need examining -- input
+    and private declarations are typechecked and evaluated without the
+    pre-evaluation `task` struct, so a declaration an expression references
+    cannot carry an attempt reference into it.
+    """
+    overridden: set[str] = set()
+    for namespace in ("runtime", "requirements"):
+        for b in inputs.enter_namespace(namespace):
+            overridden |= _runtime_value_names_from_source(b.name)
+    ans: set[str] = set()
+    for key, expr in task.runtime.items():
+        if _first_retry_varying_task_member([expr], wdl13=wdl13) is not None:
+            ans |= _runtime_value_names_from_source(key)
+    return ans - overridden
+
+
+# plugin_runtime_patch entry marking a runtime_values entry the plugin
+# removed on the first attempt: prepare_attempt removes it again on each
+# retry refresh
+_REMOVED_RUNTIME_VALUE = object()
+
+
 def _try_task(
     cfg: config.Loader,
     task: Tree.Task,
@@ -853,10 +1014,22 @@ def _try_task(
     container_env: Env.Bindings[Value.Base],
     terminating: Callable[[], bool],
     cache_add_paths: CallCacheAddPaths,
+    prepare_attempt: Callable[["TaskContainer", int], Env.Bindings[Value.Base]],
+    has_task_plugins: bool,
+    attempt_dependent_runtime_values: set[str],
+    plugin_runtime_patch: dict[str, Any],
 ) -> "TaskContainer":
     """
     Run the task command in the container, retrying up to runtime.preemptible occurrences of
     Interrupted errors, plus up to runtime.maxRetries occurrences of any error.
+
+    The retry budgets come from the first attempt's process_runtime() results. Before
+    each retry, prepare_attempt re-evaluates the requirements and hints for the new
+    attempt and returns the environment to evaluate the command in; the budgets are
+    not re-read from the refreshed values. The plugins' first-attempt edits to
+    attempt-invariant runtime values are captured into plugin_runtime_patch for
+    prepare_attempt to reapply on each retry; if they edited an attempt-dependent
+    runtime value, a retry fails instead (see below).
     """
     from docker.errors import BuildError as DockerBuildError  # delay heavy import
 
@@ -867,31 +1040,66 @@ def _try_task(
 
     command = None
     plugin_changed_command = False
+    # names of attempt-dependent container.runtime_values entries edited on
+    # the first attempt by the plugin that processed the task's inputs,
+    # command, and outputs (detected at the plugin stage below); a retry
+    # cannot proceed with such an edit, so it fails instead (see the retry
+    # path below). The plugin's other runtime-value edits are captured into
+    # plugin_runtime_patch at the same point.
+    plugin_attempt_dependent_edits: set[str] = set()
     assert isinstance(task.command, Expr.TaskCommand)
-    command_uses_task_attempt = _task_command_uses_task_attempt(task.command)
+    # Most task.* values can change from one attempt to the next (task.attempt,
+    # and in WDL 1.3 also task.previous and the computed requirements, which are
+    # re-evaluated per attempt), so a command referencing any of them must be
+    # re-evaluated on retry. Commands referencing only invariant members
+    # (task.name and the like) needn't be.
+    is_wdl13 = wdl_version_geq(task.effective_wdl_version, WDLVersion.V1_3)
+    command_task_member = _task_command_retry_varying_member(task.command, wdl13=is_wdl13)
 
     while True:
         if terminating():
             raise Terminated()
 
-        if command is None or command_uses_task_attempt:
+        if command is None or command_task_member is not None:
             command = _eval_task_command(
                 cfg,
                 task,
                 logger,
                 container,
                 container_env,
-                attempt=container.try_counter - 1,
                 cache_add_paths=cache_add_paths,
             )
             if container.try_counter == 1:
                 assert retries == 0 and interruptions == 0 and not plugin_changed_command
-                # let plugin(s) process command & container
+                # let plugin(s) process command & container. These plugins
+                # (the coroutine plugins that process the task's inputs,
+                # command, and outputs -- not container backends) process
+                # the command and container only on this first attempt;
+                # when a retry is possible, copy runtime_values (shallowly)
+                # beforehand so their edits to it can be detected
+                # afterwards: edits to attempt-invariant entries go into
+                # plugin_runtime_patch, for prepare_attempt to reapply on
+                # each retry, while an edit to an attempt-dependent entry
+                # makes a retry fail (see the retry path below).
+                runtime_values_before_plugins = (
+                    dict(container.runtime_values)
+                    if has_task_plugins and (max_retries > 0 or max_interruptions > 0)
+                    else None
+                )
                 recv = plugins.send({"command": command, "container": container})
                 plugin_command, container = (recv[k] for k in ("command", "container"))
                 if plugin_command != command:
                     plugin_changed_command = True
                     command = plugin_command
+                if runtime_values_before_plugins is not None:
+                    plugin_edits = _edited_runtime_value_names(
+                        runtime_values_before_plugins, container.runtime_values
+                    )
+                    plugin_attempt_dependent_edits = plugin_edits & attempt_dependent_runtime_values
+                    for key in plugin_edits - attempt_dependent_runtime_values:
+                        plugin_runtime_patch[key] = container.runtime_values.get(
+                            key, _REMOVED_RUNTIME_VALUE
+                        )
         assert isinstance(command, str)
         logger.debug(_("command", command=command.strip()))
 
@@ -954,16 +1162,40 @@ def _try_task(
                 retries += 1
             else:
                 raise
-            if command_uses_task_attempt and plugin_changed_command:
-                # Our plugin API, designed well before the addition of `task.attempt` in WDL 1.2,
-                # doesn't allow for reprocessing the command after a retry; to be safe, we fail if
-                # the command uses `task.attempt` and the plugin changed the (first-try) command.
+            if command_task_member is not None and plugin_changed_command:
+                # Our plugin API, designed well before the addition of `task.attempt`
+                # in WDL 1.2, doesn't allow for reprocessing the command after a
+                # retry; to be safe, we fail if the command uses a task.* value
+                # that can change on retry and the plugin changed the (first-try)
+                # command.
+                member_ref = f"task.{command_task_member}" if command_task_member else "task"
                 raise Error.RuntimeError(
-                    "task command uses task.attempt, but a task plugin changed the command; "
-                    "cannot retry with an updated task.attempt value"
+                    f"Cannot retry with an updated {member_ref} value: a plugin that "
+                    f"processes the task's inputs, command, and outputs changed the "
+                    f"command"
                 ) from exn
+            if plugin_attempt_dependent_edits:
+                # A plugin changed a runtime value whose expression references
+                # the attempt context: the retry would re-evaluate the
+                # expression, discarding the change, and the changed value
+                # cannot be carried into the re-evaluation -- fail instead of
+                # proceeding with either value silently substituted.
+                raise Error.RuntimeError(
+                    "Cannot retry: runtime value(s) "
+                    + ", ".join(sorted(plugin_attempt_dependent_edits))
+                    + " were changed by a plugin that processes the task's inputs, "
+                    "command, and outputs, and their expressions reference the "
+                    "attempt context (task.attempt/task.previous), so the changed "
+                    "values cannot be carried into the retry"
+                ) from exn
+            if is_wdl13:
+                # Snapshot the outgoing attempt's computed requirements; the next
+                # attempt exposes them as task.previous (in requirements, hints,
+                # command, and outputs).
+                container.snapshot_task_previous(task)
             _delete_work(cfg, logger, container, False)
             container.reset(logger)
+            container_env = prepare_attempt(container, container.try_counter - 1)
 
 
 def _eval_task_command(
@@ -972,21 +1204,14 @@ def _eval_task_command(
     logger: logging.Logger,
     container: "TaskContainer",
     container_env: Env.Bindings[Value.Base],
-    attempt: int,
     cache_add_paths: CallCacheAddPaths,
 ) -> str:
     """
-    Evaluate the task command expression. In WDL 1.2, this may occur multiple times if retrying and
-    the command uses `task.attempt`.
+    Evaluate the task command expression, in the attempt's prepared
+    environment (already binding the task runtime info struct for the
+    attempt; see prepare_attempt in run_local_task). In WDL 1.2, this may
+    occur multiple times if retrying and the command uses `task.attempt`.
     """
-    assert attempt >= 0
-    command_env = container_env
-    if wdl_version_geq(task.effective_wdl_version, WDLVersion.V1_2):
-        container.update_task_runtime_info_struct(
-            attempt=Value.Int(attempt),
-        )
-        assert container.task_runtime_info_struct is not None
-        command_env = command_env.bind("task", container.task_runtime_info_struct)
     old_command_dedent = cfg["task_runtime"].get_bool("old_command_dedent")
     # pylint: disable=E1101
     placeholder_re = regex.compile(cfg["task_runtime"]["placeholder_regex"], flags=regex.POSIX)
@@ -999,31 +1224,82 @@ def _eval_task_command(
         eval_context=StdLib.EvalContext(placeholder_regex=placeholder_re),
     )
     assert isinstance(task.command, Expr.TaskCommand)
-    ans = task.command.eval(command_env, command_stdlib, dedent=not old_command_dedent).value
+    ans = task.command.eval(container_env, command_stdlib, dedent=not old_command_dedent).value
     if old_command_dedent:  # see issue #674
         ans = _util.strip_leading_whitespace(ans)[1]
     return ans
 
 
-def _task_command_uses_task_attempt(command: Expr.TaskCommand) -> bool:
+# members of the `task` runtime info struct whose values are fixed for the
+# duration of a task run; all other members reflect the current attempt (the
+# attempt counter, the previous attempt's computed requirements, and the
+# requirements as re-evaluated for this attempt)
+_TASK_INVARIANT_MEMBERS = frozenset(["name", "id", "meta", "parameter_meta"])
+
+
+def _task_command_retry_varying_member(command: Expr.TaskCommand, wdl13: bool) -> str | None:
     """
-    Test whether the command uses WDL 1.2's `task.attempt` (which necessitates re-evaluating the
-    command on retry).
+    If the task command references a member of the `task` runtime info struct whose
+    value can change from one attempt to the next, return the name of the first such
+    member accessed (e.g. "attempt" or "previous"; "" for a bare `task` reference,
+    which captures the whole struct). Return None if the command references only
+    members that cannot change between attempts, or doesn't reference `task`.
     """
-    exprs = [part.expr for part in command.parts if isinstance(part, Expr.Placeholder)]
+    return _first_retry_varying_task_member(
+        [part.expr for part in command.parts if isinstance(part, Expr.Placeholder)],
+        wdl13=wdl13,
+    )
+
+
+def _first_retry_varying_task_member(exprs: Iterable[Expr.Base], wdl13: bool) -> str | None:
+    """
+    Like :func:`_task_command_retry_varying_member`, but over an arbitrary set of
+    expressions (e.g. a requirements/runtime section entry).
+
+    In WDL 1.3 the requirements/hints expressions may themselves use task.attempt
+    and task.previous, so every non-invariant member can vary. In WDL 1.2 they
+    cannot, so only `attempt` (and a bare `task`, which includes it) can vary.
+    """
+
+    def varies(member: str) -> bool:
+        if member == "":
+            return True  # a bare `task` reference captures the attempt member too
+        return member == "attempt" if not wdl13 else member not in _TASK_INVARIANT_MEMBERS
+
+    exprs = list(exprs)
     while exprs:
         expr = exprs.pop()
-        if (
-            isinstance(expr, Expr.Get)
-            and expr.member == "attempt"
-            and isinstance(expr.expr, Expr.Get)
-            and expr.expr.member is None
-            and isinstance(expr.expr.expr, Expr.Ident)
-            and expr.expr.expr.name == "task"
-        ) or (isinstance(expr, Expr.Ident) and expr.name == "task.attempt"):
-            return True
-        exprs.extend(child for child in expr.children if isinstance(child, Expr.Base))
-    return False
+        member: str | None = None
+        task_rooted = False
+        if isinstance(expr, Expr.Ident):
+            if expr.name == "task":
+                member = ""
+                task_rooted = True
+            elif expr.name.startswith("task."):
+                member = expr.name.split(".")[1]
+                task_rooted = True
+        elif isinstance(expr, Expr.Get):
+            # descend to the root of the member-access chain; the member accessed
+            # directly on `task` is the last non-None member seen before reaching
+            # the root identifier
+            node: Expr.Base = expr
+            while isinstance(node, Expr.Get):
+                if node.member is not None:
+                    member = node.member
+                node = node.expr
+            if isinstance(node, Expr.Ident) and node.name == "task":
+                task_rooted = True
+                if member is None:
+                    member = ""
+            else:
+                member = None
+        if member is not None and varies(member):
+            return member
+        if not task_rooted:
+            # a task-rooted access is fully accounted above; don't descend into
+            # it, lest its root identifier be misread as a bare `task` reference
+            exprs.extend(child for child in expr.children if isinstance(child, Expr.Base))
+    return None
 
 
 def _eval_task_outputs(
