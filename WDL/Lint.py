@@ -233,6 +233,42 @@ def _parent_executable(obj: Error.SourceNode) -> Tree.Task | Tree.Workflow | Non
 
 
 @a_linter
+class InvalidStringEscape(Linter):
+    """Warn about unsupported escapes in quoted WDL string literals."""
+
+    # WDL 1.0 allows more single-letter and shorter octal escapes than 1.1.
+    _legacy_escape = regex.compile(
+        r"""\\(?:[\\'"nrbtfav?]|[0-7]{1,3}|x[0-9a-fA-F]+|u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8})"""
+        r"|(?P<invalid>\\[\s\S]?)"
+    )
+    _modern_escape = regex.compile(
+        r"""\\(?:[\\'"nt]|[~$](?=\{)|[0-7]{3}|x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8})"""
+        r"|(?P<invalid>\\[\s\S]?)"
+    )
+
+    def expr(self, obj: Expr.Base) -> None:
+        if (
+            not isinstance(obj, Expr.String)
+            or isinstance(obj, Expr.TaskCommand)
+            or obj.parts[0] not in ("'", '"')
+        ):
+            return
+
+        modern = wdl_version_geq(_find_doc(obj).effective_wdl_version, WDLVersion.V1_1)
+        pattern = self._modern_escape if modern else self._legacy_escape
+        for part in obj.parts[1:-1]:
+            if isinstance(part, str):
+                match = next((item for item in pattern.finditer(part) if item.group("invalid")), None)
+                if match is not None:
+                    self.add(
+                        obj,
+                        f"Unsupported escape sequence {match.group('invalid')!r} in WDL string literal",
+                        pos=obj.pos,
+                    )
+                    return
+
+
+@a_linter
 class StringCoercion(Linter):
     # String declaration with non-String rhs expression
     # File-to-String coercions are normal in tasks, but flagged at the workflow level.
