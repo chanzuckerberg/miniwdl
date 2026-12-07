@@ -109,15 +109,15 @@ Instead of local paths for File and Directory inputs, miniwdl can accept URIs an
 
 The miniwdl runner's configuration loader sources from command-line options, environment variables, and a configuration file, in that priority order.
 
-### default.cfg
+### Built-in defaults
 
-The available configuration options are exemplified in [`default.cfg`](https://github.com/chanzuckerberg/miniwdl/blob/main/WDL/runtime/config_templates/default.cfg), which follows the format of [Python's configparser module](https://docs.python.org/3/library/configparser.html#quick-start), organized into `[SECTION]` headings with `KEY = VALUE` entries in each section. Some values take the form of a JSON object or array, which may span multiple lines with indentation.
+The available configuration options are listed in the [configuration options reference](runner_config.rst). The built-in file, `default.cfg`, follows the format of [Python's configparser module](https://docs.python.org/3/library/configparser.html#quick-start), organized into `[SECTION]` headings with `KEY = VALUE` entries in each section. Some values take the form of a JSON object or array, which may span multiple lines with indentation.
 
 Miniwdl loads these defaults from the locally installed copy of that file.
 
 ### Custom configuration files
 
-First step: `miniwdl configure` interactively drafts a configuration file with common options in the default location. Subsequently, running this command will display the effective configuration.
+First step: `miniwdl configure` interactively drafts a configuration file with common options in the default location. Run `miniwdl configure --show` to see the effective non-default settings, even if you have no custom file.
 
 Upon starting, miniwdl looks for a custom configuration file in the following locations:
 
@@ -149,9 +149,20 @@ Any option can thus be set/changed temporarily without a configuration file.
 
 `miniwdl run` command-line arguments override the other sources. If in doubt, running with `--debug` logs the effective configuration and sources.
 
+### Hard link output files
+
+By default, the run's `out/` directory contains symbolic links to output files in their original locations. If your filesystem supports hard links, use them instead by adding this to your configuration file:
+
+```ini
+[file_io]
+output_hardlinks = true
+```
+
+You can also set `MINIWDL__FILE_IO__OUTPUT_HARDLINKS=true` in the environment. The output files and the run directory must be on the same filesystem.
+
 ### Call cache
 
-Miniwdl can cache task & workflow outputs, reusing them for repeat calls with the same inputs, for example while debugging an intermediate task or sub-workflow, or resuming from a transient error. This functionality must be enabled in the configuration; the relevant options are listed in the [`default.cfg`](https://github.com/chanzuckerberg/miniwdl/blob/main/WDL/runtime/config_templates/default.cfg) template, `[call_cache]` section. A minimal configuration might include:
+Miniwdl can cache task & workflow outputs, reusing them for repeat calls with the same inputs, for example while debugging an intermediate task or sub-workflow, or resuming from a transient error. This functionality must be enabled in the configuration; the relevant options are listed in the [configuration options reference](runner_config.rst) template, `[call_cache]` section. A minimal configuration might include:
 
 ```ini
 [call_cache]
@@ -173,7 +184,7 @@ Details:
 
 By default, downloaded URI inputs are used only for the current run, stored under the run directory. Miniwdl can also store downloads in a central directory, where subsequent runs (even of different tasks and workflows) can reference them by URI without downloading them again. This permits efficient use of WDL input templates referring to public databases by URI (e.g. reference genomes, sequence databases, interval lists), without having to rewrite them with local, non-portable paths.
 
-The download cache must be enabled in the configuration; the relevant options are listed in the [`default.cfg`](https://github.com/chanzuckerberg/miniwdl/blob/main/WDL/runtime/config_templates/default.cfg) template, `[download_cache]` section. A minimal configuration might include:
+The download cache must be enabled in the configuration; the relevant options are listed in the [configuration options reference](runner_config.rst) template, `[download_cache]` section. A minimal configuration might include:
 
 ```ini
 [download_cache]
@@ -193,7 +204,7 @@ Details:
 
 ### Advanced options
 
-Review [`default.cfg`](https://github.com/chanzuckerberg/miniwdl/blob/main/WDL/runtime/config_templates/default.cfg) for numerous advanced configuration options, which can be set as described above.
+Review [configuration options reference](runner_config.rst) for numerous advanced configuration options, which can be set as described above.
 
 ## Using NVIDIA GPU
 

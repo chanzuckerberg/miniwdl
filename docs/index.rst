@@ -24,6 +24,7 @@ Then follow the :doc:`getting_started` tutorial. The documentation is organized 
 * **Getting started**: the :doc:`tutorial <getting_started>` and :doc:`FAQ`
 * **miniwdl run**: :doc:`reference <runner_reference>` (run directory
   structure, task requirements, URI downloads, configuration, caching),
+  :doc:`configuration options <runner_config>`,
   :doc:`optimization <runner_advanced>` guidelines, alternate
   :doc:`container runtimes <runner_backends>`, and :doc:`command-line options <runner_cli>`
 * **Other tools**: :doc:`miniwdl check <check>`, :doc:`miniwdl input_template <input_template>`,
@@ -46,6 +47,7 @@ Then follow the :doc:`getting_started` tutorial. The documentation is organized 
    :hidden:
 
    Reference <runner_reference.md>
+   Configuration options <runner_config.rst>
    Optimization <runner_advanced.md>
    Container runtimes <runner_backends.md>
    Command line <runner_cli.rst>
