@@ -201,6 +201,7 @@ class SwarmContainer(TaskContainer):
         # scheduling (e.g. waiting until requested # of CPUs are available).
         svc = None
         exit_code = None
+        quiet_termination = False
         try:
             kwargs = {
                 # unique name with some human readability; docker limits to 63 chars (issue #327)
@@ -288,19 +289,17 @@ class SwarmContainer(TaskContainer):
                     if "running" in self._observed_states:
                         poll_stderr()
 
-                logger.debug(
-                    _(
-                        "docker service logs",
-                        stdout=[msg.decode().rstrip() for msg in svc.logs(stdout=True)],
-                        stderr=[msg.decode().rstrip() for msg in svc.logs(stderr=True)],
-                    )
-                )
-
             # retrieve and check container exit status
             assert isinstance(exit_code, int)
             return exit_code
+        except Terminated as exn:
+            quiet_termination = exn.quiet
+            raise
         finally:
             if svc:
+                success = exit_code is not None and self.success_exit_code(exit_code)
+                if not quiet_termination:
+                    self._log_service(logger, svc, success)
                 for attempt in range(999):
                     try:
                         svc.remove()
@@ -323,6 +322,23 @@ class SwarmContainer(TaskContainer):
                 logger, client, isinstance(exit_code, int) and self.success_exit_code(exit_code)
             )
             client.close()
+
+    @staticmethod
+    def _log_service(
+        logger: logging.Logger, svc: docker.models.services.Service, success: bool
+    ) -> None:
+        if success and not logger.isEnabledFor(logging.DEBUG):
+            return
+        try:
+            stdout = [msg.decode(errors="replace").rstrip() for msg in svc.logs(stdout=True)]
+            stderr = [msg.decode(errors="replace").rstrip() for msg in svc.logs(stderr=True)]
+        except docker.errors.DockerException as exn:
+            log_service = logger.debug if success else logger.warning
+            log_service(_("unable to fetch docker service logs", error=str(exn)))
+            return
+        if stdout or stderr:
+            log_service = logger.debug if success else logger.warning
+            log_service(_("docker service logs", stdout=stdout, stderr=stderr))
 
     def resolve_tag(
         self, logger: logging.Logger, client: docker.DockerClient, image_tag: str
