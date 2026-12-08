@@ -41,7 +41,13 @@ class SwarmContainer(TaskContainer):
         worker_nodes = []
 
         with contextlib.ExitStack() as cleanup:
-            client = docker.from_env(version="auto")
+            try:
+                client = docker.from_env(version="auto")
+            except docker.errors.DockerException as exn:
+                raise Error.RuntimeError(
+                    "Cannot connect to Docker. Run `docker info` as the current user "
+                    "to check that the daemon is running and accessible."
+                ) from exn
             cleanup.callback(lambda: client.close())
             terminating = cleanup.enter_context(TerminationSignalFlag(logger))
             logger.debug("dockerd :: " + json.dumps(client.version())[1:-1])
