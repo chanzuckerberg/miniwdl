@@ -91,18 +91,17 @@ class SingularityContainer(SubprocessBase):
         ans += self.cfg.get_list("singularity", "run_options")
 
         mounts = self.prepare_mounts()
-        # Also create a scratch directory and mount to /tmp and /var/tmp
-        # For context why this is needed:
-        #   https://github.com/hpcng/singularity/issues/5718
-        # TODO: provide opt-out for those able to edit /etc/singularity/singularity.conf to
-        #       increase sessiondir max size
-        tempdir = cleanup.enter_context(
-            tempfile.TemporaryDirectory(prefix="_singularity_tmpdir_", dir=self.host_dir)
-        )
-        os.mkdir(os.path.join(tempdir, "tmp"))
-        os.mkdir(os.path.join(tempdir, "var_tmp"))
-        mounts.append(("/tmp", os.path.join(tempdir, "tmp"), True))
-        mounts.append(("/var/tmp", os.path.join(tempdir, "var_tmp"), True))
+        tempdir = None
+        if self.cfg.get_bool("singularity", "mount_tmpdir"):
+            # Bind a task-local scratch directory by default because the runtime's
+            # private mounts may have limited space.
+            tempdir = cleanup.enter_context(
+                tempfile.TemporaryDirectory(prefix="_singularity_tmpdir_", dir=self.host_dir)
+            )
+            os.mkdir(os.path.join(tempdir, "tmp"))
+            os.mkdir(os.path.join(tempdir, "var_tmp"))
+            mounts.append(("/tmp", os.path.join(tempdir, "tmp"), True))
+            mounts.append(("/var/tmp", os.path.join(tempdir, "var_tmp"), True))
 
         logger.info(
             _(
