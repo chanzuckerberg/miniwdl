@@ -838,6 +838,37 @@ class TestTypes(unittest.TestCase):
             """).typecheck()
 
 class TestDoc(unittest.TestCase):
+    def test_unknown_identifier_suggestion(self):
+        source = """
+        version 1.0
+        workflow example {
+          input { String recipient }
+          output { String greeting = RECiPIEN }
+        }
+        """
+        with self.assertRaisesRegex(WDL.Error.UnknownIdentifier, r"Did you mean recipient\?"):
+            WDL.parse_document(source).typecheck()
+        with self.assertRaisesRegex(WDL.Error.UnknownIdentifier, r"Unknown identifier zzzzzz$"):
+            WDL.parse_document(source.replace("RECiPIEN", "zzzzzz")).typecheck()
+        WDL.parse_document(source.replace("RECiPIEN", "recipient")).typecheck()
+
+    def test_unknown_namespace_member_suggestion(self):
+        source = """
+        version 1.0
+        task lookup {
+          command {}
+          output { String recipient = "world" }
+        }
+        workflow example {
+          call lookup
+          output { String greeting = lookup.recipent }
+        }
+        """
+        with self.assertRaisesRegex(
+            WDL.Error.UnknownIdentifier, r"No recipent in namespace lookup\. Did you mean recipient\?"
+        ):
+            WDL.parse_document(source).typecheck()
+
     def test_count_foo(self):
         doc = r"""#foo
 workflow count_lines_matching {
