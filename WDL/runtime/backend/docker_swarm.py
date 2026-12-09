@@ -193,6 +193,7 @@ class SwarmContainer(TaskContainer):
             )
         mounts = self.prepare_mounts(logger)
         resources, user, groups = self.misc_config(logger)
+        groups = self._workdir_groups(logger, groups)
 
         polling_period = self.cfg.get_float("docker_swarm", "polling_period_seconds")
         server_error_retries = self.cfg.get_int("docker_swarm", "server_error_retries")
@@ -434,6 +435,21 @@ class SwarmContainer(TaskContainer):
             chmod_R_plus(mnt, file_bits=0o660, dir_bits=0o770)
 
         return mounts
+
+    def _workdir_groups(self, logger: logging.Logger, groups: list[str]) -> list[str]:
+        """Include the inherited group on a setgid task directory when available."""
+        workdir_stat = os.stat(self.host_dir)
+        gid = workdir_stat.st_gid
+        if not workdir_stat.st_mode & stat.S_ISGID or str(gid) in groups:
+            return groups
+        if gid in os.getgroups() and gid <= 2147483647:
+            return [*groups, str(gid)]
+        logger.warning(
+            "cannot add supplementary group %s for the setgid task directory %s",
+            gid,
+            self.host_dir,
+        )
+        return groups
 
     def misc_config(
         self, logger: logging.Logger
