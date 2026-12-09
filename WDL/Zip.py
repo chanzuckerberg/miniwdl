@@ -75,7 +75,6 @@ def build(
                 json.dump(inputs, inputs_file, indent=2)
         with open(os.path.join(dir_to_zip, "MANIFEST.json"), "w") as manifest_file:
             json.dump(manifest, manifest_file, indent=2)
-        logger.debug("manifest = " + json.dumps(manifest))
         added: dict[str, str] = {}
         if additional_files:
             added = add_additional_files(dir_to_zip, additional_files, zip_paths, wdls, logger)
@@ -91,6 +90,7 @@ def build(
                 manifest["addAllRelativeFileURLs"] = sorted(swept_files)
                 with open(os.path.join(dir_to_zip, "MANIFEST.json"), "w") as manifest_file:
                     json.dump(manifest, manifest_file, indent=2)
+        logger.debug("manifest = " + json.dumps(manifest))
 
         # warn about source-relative references the archive doesn't cover
         _check_source_relative_refs(dir_to_zip, zip_paths, wdls, logger)
@@ -559,6 +559,7 @@ def _check_source_relative_refs(
     refs = _scan_source_relative_refs(wdls)
     if not refs:
         return
+    archive_dirs: dict[str, str] | None = None
     try:
         archive_dirs = dict(_additional_source_dirs(zip_paths, wdls))
     except Error.InputError as exn:
@@ -569,14 +570,13 @@ def _check_source_relative_refs(
                 reason=str(exn),
             )
         )
-        archive_dirs = {}
     _warn_uncovered_refs(refs, zip_dir, archive_dirs, logger)
 
 
 def _warn_uncovered_refs(
     refs: list[_SourceRelativeRef],
     zip_dir: str,
-    archive_dirs: dict[str, str],
+    archive_dirs: dict[str, str] | None,
     logger: logging.Logger,
 ) -> None:
     # warn about each reference the archive doesn't cover (warn, never fail)
@@ -584,6 +584,11 @@ def _warn_uncovered_refs(
     for ref in refs:
         fields: dict[str, Any] = {"reference": ref.description}
         if ref.kind == kind.OK:
+            if archive_dirs is None:
+                # the archive layout couldn't be determined (warned about by the
+                # caller), so coverage of existing references is unknown; claiming
+                # they're uncovered would misreport it
+                continue
             dest = _source_relative_dest(ref, archive_dirs)
             if dest is not None and _staged_covers(ref, dest, zip_dir):
                 continue
@@ -625,9 +630,9 @@ def _git_ls_files(source_dir: str) -> set[str] | None:
     command lists tracked files plus untracked files not excluded by git's standard
     ignore rules (``.gitignore`` files at every level of the work tree,
     ``.git/info/exclude``, and global excludes), with NUL-separated paths relative to
-    ``source_dir`` (``-z`` leaves non-ASCII names unquoted). Ignore semantics --
-    inheritance, negations, pruning of excluded directories -- are git's own rather
-    than a reimplementation. Returns None if ``source_dir`` isn't in a git work tree,
+    ``source_dir`` (``-z`` leaves non-ASCII names unquoted); the ignore semantics
+    are git's own rather than a reimplementation. Returns None if ``source_dir``
+    isn't in a git work tree,
     in which case the caller sweeps all files without ignore filtering.
 
     If git can't be consulted at all (no usable executable, or the command fails for
@@ -639,6 +644,8 @@ def _git_ls_files(source_dir: str) -> set[str] | None:
     directory is treated as a plain directory and None is returned.
     """
     try:
+        # LC_ALL=C: the "not a git repository" stderr check below matches git's
+        # message textually, and git localizes its messages
         proc = subprocess.run(
             [
                 "git",
@@ -652,6 +659,7 @@ def _git_ls_files(source_dir: str) -> set[str] | None:
             ],
             capture_output=True,
             check=False,
+            env={**os.environ, "LC_ALL": "C"},
         )
     except OSError as exn:
         if _repository_evidence(source_dir):
@@ -754,9 +762,10 @@ def _add_all_relative_files(
                     )
                 )
                 continue
-            if not os.path.isfile(file_path):
-                continue  # tracked but since deleted, or a dangling symlink
             if not path_really_within(file_path, root):
+                # checked before the isfile() skip below: a symlink to a directory
+                # outside the tree, or a dangling symlink to an outside target,
+                # would otherwise be skipped silently instead of with this warning
                 logger.warning(
                     _(
                         "Skipping file for the source archive:"
@@ -766,6 +775,8 @@ def _add_all_relative_files(
                     )
                 )
                 continue
+            if not os.path.isfile(file_path):
+                continue  # tracked but since deleted, or a dangling symlink
             dest = os.path.normpath(os.path.join(archive_dir, relpath.replace("/", os.sep)))
             pairs.append((file_path, dest))
 
@@ -816,18 +827,25 @@ def _stage_files(
                     )
                 )
             continue
+        tmp_path: str | None = None
         try:
             if os.path.isdir(src):
                 os.makedirs(dest_path, exist_ok=True)
             else:
                 os.makedirs(os.path.dirname(dest_path), exist_ok=True)
-                shutil.copyfile(src, dest_path)
+                # copy to a temporary sibling and rename into place, so a failed
+                # copy never leaves a partial file at the destination, where the
+                # archive writer would pick it up as if it were complete
+                tmp_path = f"{dest_path}.part-{os.getpid()}"
+                shutil.copyfile(src, tmp_path)
+                os.replace(tmp_path, dest_path)
+                tmp_path = None
                 files.append(dest)
                 n_bytes += os.path.getsize(dest_path)
         except OSError as exn:
-            with contextlib.suppress(OSError):
-                if os.path.isfile(dest_path):
-                    os.unlink(dest_path)  # don't leave a partial copy
+            if tmp_path is not None:
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp_path)  # don't leave a partial copy
             logger.warning(
                 _(
                     "Skipping file for the source archive: could not copy it",
@@ -890,6 +908,7 @@ def _write_no_mtime_tar(tar_archive: str, src_dest_list: list[tuple[pathlib.Path
         for src, dest in src_dest_list:
             dest_info = tarfile.TarInfo(str(dest))  # Mtime by default at 0
             if src.is_dir() and not src.is_symlink():
+                dest_info.name = str(dest) + "/"  # tar convention for directory entries
                 dest_info.type = tarfile.DIRTYPE
                 dest_info.mode = 0o755  # TarInfo's default 0644 lacks directory search permission
                 dest_info.size = 0

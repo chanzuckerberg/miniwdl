@@ -86,9 +86,20 @@ class TestZipWarnings(unittest.TestCase):
             ]:
                 self.assertIn(needle, warnings)
             # a path computed by an expression isn't warned about: which file it
-            # names isn't knowable statically
+            # names isn't knowable statically -- neither under its declaration
+            # name, nor under the literal fragments or the file it would resolve
+            # to (data/dynamic_A.txt exists in the fixture)
             self.assertNotIn("computed_ref", warnings)
             self.assertNotIn("Cannot determine statically", warnings)
+            self.assertNotIn("data/dynamic_", warnings)
+            self.assertNotIn("dynamic_A.txt", warnings)
+            # and the warning set is exactly the six uncovered references above:
+            # a false positive (e.g. on the String input, or the File with no
+            # default) would show up in this count
+            scanner_warnings = [
+                record for record in logs.records if "Source-relative" in record.getMessage()
+            ]
+            self.assertEqual(len(scanner_warnings), 6)
             # the optional missing default is acceptable and stays silent
             self.assertNotIn("not_present.txt", warnings)
 
@@ -173,6 +184,16 @@ class TestZipWarnings(unittest.TestCase):
                     additional_files=[os.path.join(src, "data", "refdir", "a.txt")],
                 )
             self.assertIn("data/refdir", "\n".join(logs.output))
+
+            # staging the Directory's whole tree does cover the reference
+            with self.assertLogs(logger, level="WARNING") as logs:
+                WDL.Zip.build(
+                    doc,
+                    zip_fn,
+                    logger,
+                    additional_files=[os.path.join(src, "data", "refdir")],
+                )
+            self.assertNotIn("data/refdir", "\n".join(logs.output))
 
     def test_non_literal_expressions_silent(self):
         # only plain literals are scanned: paths computed by expressions draw no
@@ -362,6 +383,7 @@ class TestZipAddAllRelativeFiles(unittest.TestCase):
             ]:
                 pathlib.Path(os.path.join(src, relpath)).write_text("x\n")
             os.symlink(os.path.join(testdir, "outside.txt"), os.path.join(src, "escape_link"))
+            os.symlink("tracked.txt", os.path.join(src, "in_link"))
             pathlib.Path(os.path.join(src, "main.wdl")).write_text("version 1.2\nworkflow w {}\n")
             self._init_git_repo(src)
             self._git(src, "add", "-A")
@@ -391,15 +413,25 @@ class TestZipAddAllRelativeFiles(unittest.TestCase):
                 "untracked.txt",
                 "keep.log",
                 ".gitignore",
+                "in_link",
             ]:
                 self.assertTrue(os.path.isfile(os.path.join(source_dir, relpath)), relpath)
             for relpath in ["skip.log", "deleted.txt", "escape_link"]:
-                self.assertFalse(os.path.exists(os.path.join(source_dir, relpath)), relpath)
+                self.assertFalse(os.path.lexists(os.path.join(source_dir, relpath)), relpath)
             manifest = json.loads(
                 pathlib.Path(os.path.join(source_dir, "MANIFEST.json")).read_text()
             )
-            self.assertIn("tracked.txt", manifest["addAllRelativeFileURLs"])
-            self.assertIn("café.txt", manifest["addAllRelativeFileURLs"])
+            for relpath in [
+                "tracked.txt",
+                "sub/tracked_sub.txt",
+                "force_tracked.log",
+                "café.txt",
+                "untracked.txt",
+                "keep.log",
+                ".gitignore",
+                "in_link",
+            ]:
+                self.assertIn(relpath, manifest["addAllRelativeFileURLs"])
             self.assertNotIn("skip.log", manifest["addAllRelativeFileURLs"])
             # the WDL sources are staged as sources, not recorded as swept files
             self.assertNotIn("main.wdl", manifest["addAllRelativeFileURLs"])
@@ -450,7 +482,7 @@ class TestZipAddAllRelativeFiles(unittest.TestCase):
         # a repository -- a .git directory in it, or a .gitignore anywhere in
         # the tree -- makes the sweep stop with an error instead of sweeping
         # everything and bypassing the ignore rules the user relies on
-        for evidence in ["git_dir", "tree_gitignore"]:
+        for evidence in ["git_dir", "git_file", "tree_gitignore", "ancestor_gitignore"]:
             with self.subTest(evidence=evidence), contextlib.ExitStack() as cleanup:
                 testdir = cleanup.enter_context(
                     tempfile.TemporaryDirectory(prefix="miniwdl_zip_test_")
@@ -459,6 +491,11 @@ class TestZipAddAllRelativeFiles(unittest.TestCase):
                 os.makedirs(os.path.join(src, "sub"))
                 if evidence == "git_dir":
                     os.makedirs(os.path.join(src, ".git"))
+                elif evidence == "git_file":
+                    # a worktree/submodule-style .git file pointing at the git dir
+                    pathlib.Path(os.path.join(src, ".git")).write_text("gitdir: elsewhere\n")
+                elif evidence == "ancestor_gitignore":
+                    pathlib.Path(os.path.join(testdir, ".gitignore")).write_text("*.log\n")
                 else:
                     pathlib.Path(os.path.join(src, "sub", ".gitignore")).write_text("*.log\n")
                 pathlib.Path(os.path.join(src, "main.wdl")).write_text(
@@ -515,7 +552,7 @@ class TestZipAddAllRelativeFiles(unittest.TestCase):
                 WDL.Zip.build(doc, zip_fn, logger, add_all_relative_files=True)
             self.assertIn("submodule", "\n".join(logs.output))
             source_dir, _main_wdl, _inputs_file = cleanup.enter_context(WDL.Zip.unpack(zip_fn))
-            self.assertFalse(os.path.exists(os.path.join(source_dir, "sub", "inner.txt")))
+            self.assertFalse(os.path.lexists(os.path.join(source_dir, "sub", "inner.txt")))
             self.assertTrue(os.path.isfile(os.path.join(source_dir, "top.txt")))
 
     def test_add_all_relative_files_symlinks(self):
@@ -554,8 +591,8 @@ class TestZipAddAllRelativeFiles(unittest.TestCase):
                 pathlib.Path(os.path.join(source_dir, "data", "aliasdir", "inner.txt")).read_text(),
                 "inner\n",
             )
-            self.assertFalse(os.path.exists(os.path.join(source_dir, "data", "escape.txt")))
-            self.assertFalse(os.path.exists(os.path.join(source_dir, "data", "link_out")))
+            self.assertFalse(os.path.lexists(os.path.join(source_dir, "data", "escape.txt")))
+            self.assertFalse(os.path.lexists(os.path.join(source_dir, "data", "link_out")))
 
     def test_add_all_relative_files_manifest_and_summary(self):
         # the swept files are recorded in MANIFEST.json under
@@ -687,6 +724,15 @@ class TestZipRiders(unittest.TestCase):
                 WDL.CLI.unpack_source_zip(logger, cleanup, outside.dir, root)
             self.assertIn(outside.dir, str(exn.exception))
             self.assertIn(root, str(exn.exception))
+
+            # a sibling directory sharing a string prefix with file_io.root is
+            # still outside it: containment is decided by path segments
+            sibling_parent = root + "-elsewhere"
+            os.makedirs(sibling_parent)
+            cleanup.callback(shutil.rmtree, sibling_parent, True)
+            sibling = cleanup.enter_context(WDL.Zip.unpack(zip_fn, tempdir_parent=sibling_parent))
+            with self.assertRaisesRegex(WDL.Error.InputError, "outside file_io.root"):
+                WDL.CLI.unpack_source_zip(logger, cleanup, sibling.dir, root)
 
 
 if __name__ == "__main__":
