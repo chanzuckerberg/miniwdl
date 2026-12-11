@@ -15,6 +15,7 @@ given a suitable ``WDL.Env.Bindings[Value.Base]``.
 import codecs
 from abc import ABC, abstractmethod
 from collections.abc import Iterable
+from difflib import SequenceMatcher
 from typing import TYPE_CHECKING
 
 import regex
@@ -1097,6 +1098,18 @@ class Get(Base):
             # suppress children until resolution/typechecking is complete
             yield self.expr
 
+    @staticmethod
+    def _identifier_suggestion(name: str, type_env: Env.Bindings[Type.Base]) -> str:
+        matcher = SequenceMatcher(a=name.casefold(), autojunk=False)
+        best_name = ""
+        best_score = 0.6
+        for candidate in sorted(binding.name for binding in type_env if "." not in binding.name):
+            matcher.set_seq2(candidate.casefold())
+            score = matcher.ratio()
+            if score > best_score:
+                best_name, best_score = candidate, score
+        return f". Did you mean {best_name}?" if best_name else ""
+
     def _infer_type(self, type_env: Env.Bindings[Type.Base]) -> Type.Base:
         if isinstance(self.expr, _LeftName):
             # expr is a lone "name" -- try to resolve it as an identifier,
@@ -1104,7 +1117,10 @@ class Get(Base):
             if self.expr.name in type_env:
                 self.expr = Ident(self.expr.pos, self.expr.name)
             elif not self.member:
-                raise Error.UnknownIdentifier(self)
+                suggestion = self._identifier_suggestion(self.expr.name, type_env)
+                raise Error.UnknownIdentifier(
+                    self, message=f"Unknown identifier {self}{suggestion}"
+                )
         # attempt to typecheck expr, disambiguating whether it's an
         # intermediate value, a resolvable identifier, or neither
         assert self._stdlib is not None
@@ -1125,7 +1141,10 @@ class Get(Base):
                 message = None
                 if type_env.has_namespace(self.expr._ident):
                     # specific error message when namespace exists but member doesn't
-                    message = f"No {self.member} in namespace {self.expr._ident}"
+                    suggestion = self._identifier_suggestion(
+                        self.member, type_env.enter_namespace(self.expr._ident)
+                    )
+                    message = f"No {self.member} in namespace {self.expr._ident}{suggestion}"
                 raise Error.UnknownIdentifier(self, message=message) from None
             self.expr = Ident(self.pos, self._ident)
             self.expr.infer_type(
