@@ -94,6 +94,8 @@ Relative paths resolve against the working directory when there's no local direc
 
 A [source ZIP](zip.rst)'s default inputs resolve against the root of the unpacked archive, so bundle any files they reference with `miniwdl zip --add`.
 
+Declare input paths as WDL `File` values or use `Directory` where supported by the WDL version. miniwdl makes those values available in the container and supplies their container paths to the task. A plain `String` that happens to look like a path is passed through unchanged and is not localized, even if it is an absolute host path. The `[file_io] copy_input_files` and `copy_input_files_for` settings copy already-localized inputs into the task work directory. These settings do not cause miniwdl to treat string inputs as paths.
+
 ## File & Directory URI downloads
 
 Instead of local paths for File and Directory inputs, miniwdl can accept URIs and download them automatically on run start. Directory URIs should be distinguished by affixing a trailing slash. The following URI schemes have built-in support, which can be extended with plugins:
