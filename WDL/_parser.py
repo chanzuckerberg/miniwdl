@@ -831,9 +831,22 @@ class _DocTransformer(_ExprTransformer):
             for comment in self._comments
         ]
 
+        # A comment-only document has no tokens to supply a source span.
+        pos = (
+            SourcePosition(
+                uri=self.uri,
+                abspath=self.abspath,
+                line=0,
+                column=0,
+                end_line=0,
+                end_column=0,
+            )
+            if meta.empty
+            else self._sp(meta)
+        )
         return Tree.Document(
             self._source_text,
-            self._sp(meta),
+            pos,
             imports,
             structs,
             tasks,

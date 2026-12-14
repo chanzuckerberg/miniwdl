@@ -1821,7 +1821,7 @@ class Document(SourceNode):
             self.workflow.effective_wdl_version = self.effective_wdl_version
         for comment in comments:
             assert self.source_comments[comment.pos.line - 1] is None
-            assert self.source_lines[comment.pos.line - 1].endswith(comment.text)
+            assert self.source_lines[comment.pos.line - 1].removesuffix("\r").endswith(comment.text)
             self.source_comments[comment.pos.line - 1] = comment
 
     @property
