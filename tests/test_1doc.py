@@ -1853,6 +1853,40 @@ task count_lines {
         """
         WDL.parse_document(doc).typecheck()
 
+    def test_comment_only_document(self):
+        for newline in ("\n", "\r\n"):
+            with self.subTest(newline=newline):
+                txt = newline.join(["", "  # first  ", "", "# last"])
+                doc = WDL.parse_document(txt, uri="notes.wdl")
+                self.assertEqual(doc.pos, WDL.SourcePosition("notes.wdl", "", 0, 0, 0, 0))
+                self.assertEqual(doc.source_text, txt)
+                self.assertEqual(doc.source_lines, txt.split("\n"))
+                self.assertEqual(
+                    [c.text if c else None for c in doc.source_comments],
+                    [None, "  # first  ", None, "# last"],
+                )
+                self.assertEqual(doc.source_comments[1].pos.line, 2)
+                self.assertEqual(list(doc.children), [])
+                doc.typecheck()
+
+        with tempfile.NamedTemporaryFile("w", suffix=".wdl") as f:
+            f.write("# only\n")
+            f.flush()
+            loaded = WDL.load(f.name)
+            self.assertEqual(loaded.pos, WDL.SourcePosition(f.name, f.name, 0, 0, 0, 0))
+            self.assertEqual(loaded.source_comments[0].text, "# only")
+
+    def test_crlf_inline_comment(self):
+        lf_txt = "version 1.0\nworkflow w {}  # tail \n"
+        crlf_txt = lf_txt.replace("\n", "\r\n")
+        lf_doc = WDL.parse_document(lf_txt)
+        doc = WDL.parse_document(crlf_txt)
+        self.assertGreater(doc.pos.line, 0)
+        self.assertEqual(doc.pos, lf_doc.pos)
+        self.assertEqual(doc.source_lines, crlf_txt.split("\n"))
+        self.assertEqual(doc.source_comments[1].text, "  # tail ")
+        self.assertEqual(doc.source_comments[1].pos, lf_doc.source_comments[1].pos)
+
     def test_issue548_comments_buffer(self):
         # bug where the comments cache was not emptied after a SyntaxError
         bad_doc = r"""
