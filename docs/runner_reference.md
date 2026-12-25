@@ -90,9 +90,11 @@ Relative `File` and `Directory` paths in an input file (`--input inputs.json`, J
 * If a path doesn't exist relative to the input file but does exist relative to the working directory, miniwdl uses the latter and logs a warning (once per input file). This fallback is deprecated; write such paths relative to the input file, or as absolute paths.
 * If a path exists relative to both, as different files, miniwdl uses the one relative to the input file and logs a warning.
 
-Relative paths resolve against the working directory when there's no local directory to resolve against: inputs given inline, on standard input, or as `name=value` arguments; a pipe such as `--input <(...)`; and, currently, an input file fetched over http(s). URIs are used as given.
+For an input file fetched over HTTP(S), relative paths resolve against that file's URL (for example, `data/x.txt` in `https://example.org/project/inputs.json` resolves to `https://example.org/project/data/x.txt`). The resolved URI must be downloadable for the input type; there is no working-directory fallback for URL-fetched input files. Absolute local paths and already-qualified URIs are unchanged.
 
-A [source ZIP](zip.rst)'s default inputs resolve against the root of the unpacked archive, so bundle any files they reference with `miniwdl zip --add`.
+Relative paths resolve against the working directory when there's no containing input document to resolve against: inputs given inline, on standard input, or as `name=value` arguments; and a pipe such as `--input <(...)`.
+
+Relative default input paths in a [source ZIP](zip.rst) resolve against the root of the unpacked archive, so bundle any files they reference with `miniwdl zip --add`. When `miniwdl zip --input` takes an HTTP(S)-fetched input file, its relative paths instead become absolute URIs in the archive's default inputs.
 
 ## File & Directory URI downloads
 
