@@ -16,6 +16,7 @@ import traceback
 from argparse import SUPPRESS, Action, ArgumentParser, RawDescriptionHelpFormatter
 from contextlib import ExitStack
 from shlex import quote as shellquote
+from urllib.parse import urljoin, urlsplit
 
 import argcomplete
 
@@ -1155,6 +1156,7 @@ def runner_input_json_file(
 
         input_json = None
         input_dir = None
+        input_url = None
         if input_file[0] == "{":
             input_json = input_file
         elif input_file == "-":
@@ -1162,13 +1164,15 @@ def runner_input_json_file(
         else:
             read_result = asyncio.run(make_read_source(False)(input_file, [], None))
             input_json = read_result.source_text
-            if not read_result.abspath.startswith(
-                ("http:", "https:", "/dev/stdin", "/dev/fd/", "/proc/")
+            if read_result.abspath.startswith(("http:", "https:")):
+                input_url = read_result.abspath
+            elif not read_result.abspath.startswith(
+                ("/dev/stdin", "/dev/fd/", "/proc/")
             ) and os.path.isfile(read_result.abspath):
                 # resolve relative paths in a local input file against its directory, as the
-                # WDL spec suggests. Inline & stdin JSON, http(s) input files, and pipes (e.g.
-                # --input /dev/stdin or process substitution) have no meaningful containing
-                # directory, so their relative paths keep using the working directory.
+                # WDL spec suggests. Inline & stdin JSON and pipes (e.g. --input /dev/stdin
+                # or process substitution) have no meaningful containing directory, so
+                # their relative paths keep using the working directory.
                 # (/dev/stdin and /dev/fd/N pass isfile() when redirected from a regular file,
                 # hence the explicit prefixes; other /dev paths such as /dev/shm can hold
                 # ordinary input files.)
@@ -1199,6 +1203,17 @@ def runner_input_json_file(
             # - found in neither: raise a not-found error naming both locations
             path = v.value
             directory = isinstance(v, Value.Directory)
+            # For HTTP(S) input documents, resolve only relative paths against the
+            # document URL. There is no reliable pre-download existence check, so
+            # don't fall back to a potentially different file in the working directory.
+            # Leave explicitly absolute local paths and qualified URIs alone.
+            if path and input_url and not os.path.isabs(path) and not urlsplit(path).scheme:
+                path = urljoin(input_url, path)
+                if downloadable and downloadable(path, directory):
+                    return path
+                raise Error.InputError(
+                    ("Directory" if directory else "File") + " URI not downloadable: " + path
+                )
             if (
                 path  # let validate_input_path reject empty paths
                 and input_dir

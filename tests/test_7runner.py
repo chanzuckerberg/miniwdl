@@ -1709,6 +1709,109 @@ class TestDirectoryIO(RunnerTestCase):
         finally:
             os.chdir(old_cwd)
 
+    def _url_input_json(self, target, url, payload, downloadable):
+        # Fake only the input document retrieval; exercise the actual CLI source
+        # loader, JSON parsing, typed File/Directory rewriting and validation.
+        def urlretrieve(uri, filename):
+            assert uri == url
+            with open(filename, mode="w") as outfile:
+                json.dump(payload, outfile)
+
+        with patch("urllib.request.urlretrieve", side_effect=urlretrieve):
+            return WDL.CLI.runner_input_json_file(
+                target.available_inputs, target.name, url, downloadable, "/"
+            )
+
+    def test_input_json_url_relative_paths(self):
+        target = self._input_json_fixture()
+        os.makedirs(os.path.join(self._dir, "shared"))
+        with open(os.path.join(self._dir, "shared", "b.txt"), mode="w") as outfile:
+            print("decoy", file=outfile)
+        absolute = os.path.join(self._dir, "inputs", "data", "plain.txt")
+        payload = {
+            "w.plain": "data/plain.txt",
+            "w.d": "data/subdir/",
+            "w.arr": [
+                "data/a.txt",
+                "../shared/b.txt",
+                absolute,
+                "https://other.example/a.txt",
+            ],
+            "w.st": {"f": "./data/inner.txt", "s": "data/plain.txt"},
+            "w.remote": "s3://bucket/key.txt",
+        }
+
+        # Same-named local files exist (including paths in nested values). A
+        # remote input document must not silently select these decoys.
+        old_cwd = os.getcwd()
+        try:
+            os.chdir(os.path.join(self._dir, "inputs"))
+            for scheme in ("http", "https"):
+                with self.subTest(scheme=scheme):
+                    base = f"{scheme}://example.org/proj"
+                    got = self._url_input_json(
+                        target,
+                        base + "/params/inputs.json?version=2",
+                        payload,
+                        lambda fn, is_dir: "://" in fn,
+                    )
+                    assert got["plain"].value == base + "/params/data/plain.txt"
+                    # WDL Directory values canonically remove trailing separators.
+                    assert got["d"].value == base + "/params/data/subdir"
+                    assert [v.value for v in got["arr"].value] == [
+                        base + "/params/data/a.txt",
+                        base + "/shared/b.txt",
+                        absolute,
+                        "https://other.example/a.txt",
+                    ]
+                    assert got["st"].value["f"].value == base + "/params/data/inner.txt"
+                    assert got["st"].value["s"].value == "data/plain.txt"
+                    assert got["remote"].value == "s3://bucket/key.txt"
+        finally:
+            os.chdir(old_cwd)
+
+    def test_input_json_url_unsupported_download_does_not_fall_back(self):
+        target = self._input_json_fixture()
+        url = "https://example.org/proj/params/inputs.json"
+        old_cwd = os.getcwd()
+        try:
+            os.chdir(os.path.join(self._dir, "inputs"))
+            # HTTP directories aren't supported by the built-in downloader;
+            # the identically named local directory must not be used instead.
+            with self.assertRaises(WDL.Error.InputError) as ctx:
+                self._url_input_json(
+                    target,
+                    url,
+                    {"w.d": "data/subdir/"},
+                    lambda fn, is_dir: fn.startswith("https://") and not is_dir,
+                )
+            assert "https://example.org/proj/params/data/subdir" in str(ctx.exception)
+        finally:
+            os.chdir(old_cwd)
+
+    def test_input_json_url_permissive_validation_still_resolves(self):
+        target = self._input_json_fixture()
+        # zip --input deliberately accepts any path without checking that it
+        # exists. This must not disable URL rebasing of relative paths.
+        got = self._url_input_json(
+            target,
+            "https://example.org/proj/inputs.json",
+            {"w.plain": "data/plain.txt"},
+            lambda fn, is_dir: True,
+        )
+        assert got["plain"].value == "https://example.org/proj/data/plain.txt"
+
+    def test_input_json_url_empty_path_rejected(self):
+        target = self._input_json_fixture()
+        with self.assertRaises(WDL.Error.InputError) as ctx:
+            self._url_input_json(
+                target,
+                "https://example.org/proj/inputs.json",
+                {"w.d": ""},
+                lambda fn, is_dir: fn.startswith("https://"),
+            )
+        assert "Directory not found" in str(ctx.exception)
+
     def test_input_json_inline_relative_paths_use_cwd(self):
         # inline JSON has no containing file, so relative inputs still resolve
         # relative to the process working directory
