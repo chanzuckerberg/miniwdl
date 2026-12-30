@@ -1650,6 +1650,84 @@ class TestTaskContainerRetryPaths(unittest.TestCase):
         self.assertTrue(container._bind_input_files)
 
 
+class TestPodmanTerminate(unittest.TestCase):
+    # https://github.com/chanzuckerberg/miniwdl/issues/984
+    # Aborting must stop the container via `podman stop --cidfile`, since SIGTERM to
+    # `podman run` is dropped by the container's PID 1 shell. Podman itself isn't
+    # available in the main CI environment, so these mock the CLI; tests/podman.t
+    # covers the end-to-end behavior where Podman is installed.
+
+    def setUp(self):
+        self._dir = tempfile.mkdtemp(prefix="miniwdl_test_podman_terminate_")
+        self._logger = logging.getLogger(self.id())
+        self._cfg = WDL.runtime.config.Loader(self._logger, [])
+
+    def tearDown(self):
+        shutil.rmtree(self._dir)
+
+    def _container(self):
+        from WDL.runtime.backend.podman import PodmanContainer
+
+        return PodmanContainer(self._cfg, "test-run", os.path.join(self._dir, "run"))
+
+    def test_run_invocation_writes_cidfile(self):
+        from contextlib import ExitStack
+
+        container = self._container()
+        # stale cidfile from a previous attempt must not block `podman run`
+        with open(container._cidfile, "w") as outfile:
+            outfile.write("stale\n")
+        with ExitStack() as cleanup:
+            invocation = container._run_invocation(self._logger, cleanup, "ubuntu:22.04")
+        self.assertIn("--cidfile", invocation)
+        self.assertEqual(
+            invocation[invocation.index("--cidfile") + 1],
+            os.path.join(container.host_dir, "podman.cid"),
+        )
+        self.assertFalse(os.path.exists(container._cidfile))
+
+    def test_terminate_stops_container_by_cidfile(self):
+        from unittest.mock import MagicMock, patch
+
+        container = self._container()
+        with open(container._cidfile, "w") as outfile:
+            outfile.write("abc123\n")
+        proc = MagicMock()
+        with patch("WDL.runtime.backend.podman.subprocess.run") as mock_run:
+            container._terminate(self._logger, proc)
+        mock_run.assert_called_once()
+        self.assertEqual(
+            mock_run.call_args[0][0],
+            container.cli_exe + ["stop", "--time", "5", "--cidfile", container._cidfile],
+        )
+        proc.terminate.assert_not_called()
+
+    def test_terminate_without_cidfile_falls_back_to_proc(self):
+        from unittest.mock import MagicMock, patch
+
+        container = self._container()
+        proc = MagicMock()
+        with patch("WDL.runtime.backend.podman.subprocess.run") as mock_run:
+            container._terminate(self._logger, proc)
+        mock_run.assert_not_called()
+        proc.terminate.assert_called_once()
+
+    def test_terminate_stop_failure_falls_back_to_proc(self):
+        import subprocess
+        from unittest.mock import MagicMock, patch
+
+        container = self._container()
+        with open(container._cidfile, "w") as outfile:
+            outfile.write("abc123\n")
+        proc = MagicMock()
+        with patch(
+            "WDL.runtime.backend.podman.subprocess.run",
+            side_effect=subprocess.CalledProcessError(1, "podman stop"),
+        ):
+            container._terminate(self._logger, proc)
+        proc.terminate.assert_called_once()
+
+
 class TestProcessHints(unittest.TestCase):
     """
     On each task run, the core task runner evaluates the task's hints{} section and

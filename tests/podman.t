@@ -19,7 +19,7 @@ DN=$(realpath "$DN")
 cd $DN
 echo "$DN"
 
-plan tests 4
+plan tests 5
 
 export MINIWDL__SCHEDULER__CONTAINER_BACKEND=podman
 
@@ -39,3 +39,36 @@ is "$?" "0" "assemble_denovo success"
 
 is "$(find "$DN/assemble_denovo" | xargs -n 1 stat -c %u | sort | uniq)" "$(id -u)" \
     "assemble_denovo artifacts all owned by $(whoami)"
+
+# Aborting (fail_fast) must stop a running container promptly, not wait for its
+# command to finish (issue #984): one scatter shard fails after a few seconds
+# while the other sleeps for two minutes; miniwdl should exit well before that.
+cat > "$DN/abort.wdl" <<'EOF'
+version 1.2
+workflow abort {
+    scatter (seconds in [3, 120]) {
+        call sleeper { input: seconds = seconds }
+    }
+}
+task sleeper {
+    input {
+        Int seconds
+    }
+    command <<<
+        sleep ~{seconds}
+        if [ ~{seconds} -lt 60 ]; then exit 1; fi
+    >>>
+    output {}
+}
+EOF
+cd "$DN"
+abort_start=$(date +%s)
+$miniwdl run "$DN/abort.wdl" --dir "$DN/abort_run" --verbose
+abort_status="$?"
+abort_elapsed=$(( $(date +%s) - abort_start ))
+echo "abort exit status $abort_status after ${abort_elapsed}s"
+abort_prompt=1
+if [[ $abort_status -ne 0 && $abort_elapsed -lt 60 ]]; then
+    abort_prompt=0
+fi
+is "$abort_prompt" "0" "fail_fast abort stops running podman container promptly"

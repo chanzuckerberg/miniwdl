@@ -58,13 +58,26 @@ class PodmanContainer(SubprocessBase):
             _sudo_canary()
         return (image, invocation)
 
+    @property
+    def _cidfile(self) -> str:
+        # numbered per retry attempt, like the CLI log (host_cli_log_txt)
+        return os.path.join(
+            self.host_dir, f"podman{self.try_counter if self.try_counter > 1 else ''}.cid"
+        )
+
     def _run_invocation(self, logger: logging.Logger, cleanup: ExitStack, image: str) -> list[str]:
         """
         Formulate `podman run` command-line invocation
         """
+        # podman refuses to reuse an existing cidfile; clear any stale one from a prior attempt
+        # sharing this name (e.g. host_dir reused) so _terminate() can address this container
+        if os.path.exists(self._cidfile):
+            os.remove(self._cidfile)
         ans = self.cli_exe + [
             "run",
             "--rm",
+            "--cidfile",
+            self._cidfile,
             "--workdir",
             os.path.join(self.container_dir, "work"),
         ]
@@ -109,6 +122,34 @@ class PodmanContainer(SubprocessBase):
 
         cleanup.callback(lambda: self._chown(logger))
         return ans
+
+    def _terminate(self, logger: logging.Logger, proc: subprocess.Popen) -> None:
+        # SIGTERM to `podman run` is forwarded to the container's PID 1 (the task shell),
+        # where the kernel drops it for lack of a handler, so the container runs to
+        # completion despite the abort (issue #984). Stop the container explicitly instead:
+        # `podman stop` SIGTERMs PID 1 and SIGKILLs it after the grace period, which works
+        # even without a handler. Fall back to terminating the CLI if we can't address the
+        # container (cidfile not written yet, or stop fails).
+        if os.path.isfile(self._cidfile) and os.path.getsize(self._cidfile) > 0:
+            stop_cmd = self.cli_exe + ["stop", "--time", "5", "--cidfile", self._cidfile]
+            logger.notice(_("podman stop", command=" ".join(stop_cmd)))
+            try:
+                subprocess.run(
+                    stop_cmd,
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                    timeout=60,
+                )
+                return
+            except (subprocess.SubprocessError, OSError) as exn:
+                logger.error(
+                    _(
+                        "podman stop failed; terminating podman run process instead",
+                        exception=str(exn),
+                    )
+                )
+        proc.terminate()
 
     def _chown(self, logger: logging.Logger):
         if (
