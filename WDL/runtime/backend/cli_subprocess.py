@@ -109,9 +109,17 @@ class SubprocessBase(TaskContainer):
 
             # long-poll for completion
             exit_code = None
+            termination_requested = False
             while exit_code is None:
                 if terminating():
-                    proc.terminate()
+                    if not termination_requested:
+                        # first abort: let the backend stop its container its own way
+                        # (e.g. Podman needs `podman stop`; SIGTERM to `podman run` is
+                        # dropped by the container's PID 1 shell -- issue #984)
+                        self._terminate(logger, proc)
+                        termination_requested = True
+                    else:
+                        proc.terminate()
                 try:
                     exit_code = proc.wait(1)
                 except subprocess.TimeoutExpired:
@@ -141,6 +149,15 @@ class SubprocessBase(TaskContainer):
     @abstractmethod
     def _run_invocation(self, logger: logging.Logger, cleanup: ExitStack, image: str) -> list[str]:
         pass
+
+    def _terminate(self, logger: logging.Logger, proc: subprocess.Popen) -> None:
+        """
+        Stop the running container on abort (fail_fast or termination signal). The default
+        SIGTERMs the CLI subprocess, which suffices when the CLI forwards the signal to a
+        container process that acts on it. Backends where that doesn't work (Podman, issue
+        #984) override this to stop the container explicitly.
+        """
+        proc.terminate()
 
     def copy_input_files(self, logger: logging.Logger) -> None:
         assert self._bind_input_files
