@@ -1,4 +1,5 @@
 import unittest
+import warnings
 import logging
 import io
 import json
@@ -79,6 +80,72 @@ class RunnerTestCase(unittest.TestCase):
             raise
         self.assertIsNone(expected_exception, str(expected_exception) + " not raised")
         return WDL.values_to_json(outputs)
+
+
+class TestLegacyMaxTasks(unittest.TestCase):
+    def test_workflow_max_tasks(self):
+        with tempfile.TemporaryDirectory() as dn:
+            fn = os.path.join(dn, "workflow.wdl")
+            with open(fn, "w") as outfile:
+                outfile.write("version 1.0\nworkflow w { output { Int n = 7 } }\n")
+            doc = WDL.load(fn)
+            cfg = WDL.runtime.config.Loader(
+                logging.getLogger(self.id()),
+                [],
+                overrides={
+                    "scheduler": {"task_concurrency": "4", "fail_fast": "false"},
+                    "call_cache": {"dir": os.path.join(dn, "call_cache")},
+                    "download_cache": {"dir": os.path.join(dn, "download_cache")},
+                },
+            )
+            with self.assertWarnsRegex(DeprecationWarning, "task_concurrency"), self.assertLogs(
+                "wdl", level="INFO"
+            ) as logs:
+                _, outputs = WDL.runtime.run(
+                    cfg, doc.workflow, WDL.Env.Bindings(), max_tasks=2, run_dir=dn
+                )
+            self.assertEqual(WDL.values_to_json(outputs), {"n": 7})
+            self.assertTrue(
+                any("task thread pool initialized" in msg and "task_concurrency: 2" in msg
+                    for msg in logs.output),
+                logs.output,
+            )
+            self.assertEqual(cfg["scheduler"].get_int("task_concurrency"), 4)
+            self.assertFalse(cfg["scheduler"].get_bool("fail_fast"))
+            # A subsequent normal run with the same loader must still honor its configured limit.
+            with warnings.catch_warnings(), self.assertLogs("wdl", level="INFO") as logs:
+                warnings.simplefilter("error", DeprecationWarning)
+                _, outputs = WDL.runtime.run(
+                    cfg, doc.workflow, WDL.Env.Bindings(), run_dir=dn
+                )
+            self.assertEqual(WDL.values_to_json(outputs), {"n": 7})
+            self.assertTrue(
+                any("task thread pool initialized" in msg and "task_concurrency: 4" in msg
+                    for msg in logs.output),
+                logs.output,
+            )
+
+    def test_task_max_tasks(self):
+        cfg = WDL.runtime.config.Loader(logging.getLogger(self.id()), [])
+        doc = WDL.parse_document("version 1.0\ntask t { command {} }")
+        doc.typecheck()
+        inputs = WDL.Env.Bindings()
+        with self.assertWarnsRegex(DeprecationWarning, "task_concurrency"), patch.object(
+            WDL.runtime, "run_local_task", return_value=("unused", inputs)
+        ) as dispatch:
+            WDL.runtime.run(cfg, doc.tasks[0], inputs, max_tasks=2, run_dir="/unused")
+        dispatch.assert_called_once_with(cfg, doc.tasks[0], inputs, run_dir="/unused")
+
+    def test_workflow_max_tasks_none(self):
+        cfg = WDL.runtime.config.Loader(logging.getLogger(self.id()), [])
+        doc = WDL.parse_document("version 1.0\nworkflow w { output { Int n = 7 } }")
+        doc.typecheck()
+        inputs = WDL.Env.Bindings()
+        with self.assertWarnsRegex(DeprecationWarning, "task_concurrency"), patch.object(
+            WDL.runtime, "run_local_workflow", return_value=("unused", inputs)
+        ) as dispatch:
+            WDL.runtime.run(cfg, doc.workflow, inputs, max_tasks=None, run_dir="/unused")
+        dispatch.assert_called_once_with(cfg, doc.workflow, inputs, run_dir="/unused")
 
 
 class TestRunSelfTest(unittest.TestCase):
