@@ -5,6 +5,8 @@ flexible input loading features; and avoids conflicting with the runtime's threa
 handlers. Alternatively, it's possible to call ``WDL.runtime.run()`` directly if needed.
 """
 
+import warnings
+from copy import deepcopy
 from typing import Any
 
 from .. import Env, Tree, Value
@@ -41,6 +43,8 @@ def run(
     :param run_dir: directory under which to create a timestamp-named subdirectory for this run
                     (defaults to current working directory).
                     If the final path component is ``.`` then operate in run_dir directly.
+    :param max_tasks: deprecated; use the ``[scheduler] task_concurrency`` configuration option
+                      instead. Retained as a per-run concurrency override for workflows.
     :return: ``(run_dir, outputs_env)``
 
     Typical usage:
@@ -62,7 +66,16 @@ def run(
        # Generate JSON-like outputs dict, with keys namespaced by the executable name
        outputs_dict = WDL.values_to_json(outputs_env, exe.name)
     """
-    if "max_tasks" in run_kwargs and isinstance(exe, Tree.Task):
-        del run_kwargs["max_tasks"]  # N/A to run_local_task
+    if "max_tasks" in run_kwargs:
+        max_tasks = run_kwargs.pop("max_tasks")
+        warnings.warn(
+            "max_tasks is deprecated; use [scheduler] task_concurrency instead",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        if isinstance(exe, Tree.Workflow) and max_tasks is not None:
+            # Keep this legacy argument local to the workflow run.
+            cfg = deepcopy(cfg)
+            cfg.override({"scheduler": {"task_concurrency": max_tasks}})
     entrypoint = run_local_task if isinstance(exe, Tree.Task) else run_local_workflow
     return entrypoint(cfg, exe, inputs, **run_kwargs)  # type: ignore
